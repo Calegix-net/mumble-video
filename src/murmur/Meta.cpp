@@ -886,17 +886,20 @@ void Meta::getOSInfo() {
 	qsOSVersion = OSInfo::getOSDisplayableVersion();
 }
 
-void Meta::bootAll(const ::mumble::db::ConnectionParameter &connectionParam, bool createDefaultInstance) {
-	std::vector< unsigned int > bootServerIDs = dbWrapper.getBootServers();
-
-	if (bootServerIDs.empty() && createDefaultInstance) {
-		// Create a default server instance
-		bootServerIDs.push_back(dbWrapper.addServer());
-		dbWrapper.setServerBootProperty(bootServerIDs[0], true);
+void Meta::createDefaultInstanceIfMissing() {
+	if (dbWrapper.getBootServers().empty()) {
+		unsigned int serverID = dbWrapper.addServer();
+		dbWrapper.setServerBootProperty(serverID, true);
 		qWarning("Created new server default instance");
 	}
+}
 
-	for (unsigned int currentServerID : bootServerIDs) {
+void Meta::bootAll(const ::mumble::db::ConnectionParameter &connectionParam, bool createDefaultInstance) {
+	if (createDefaultInstance) {
+		createDefaultInstanceIfMissing();
+	}
+
+	for (unsigned int currentServerID : dbWrapper.getBootServers()) {
 		boot(connectionParam, currentServerID);
 	}
 }
