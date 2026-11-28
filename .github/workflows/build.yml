@@ -111,6 +111,22 @@ jobs:
           name: mumble-video-server-linux-x86_64
           path: out/mumble-video-server-linux-x86_64.tar.gz
 
+      # The server image, built and checked on every run (pull requests included) against the usages
+      # documented for the official image, so it stays a drop-in for it. The push below reuses these
+      # layers from the cache.
+      - name: Build the server image
+        uses: docker/build-push-action@v6
+        with:
+          context: out/server
+          file: docker/Dockerfile.server
+          tags: mumble-video-server:test
+          load: true
+          cache-from: type=gha,scope=server-image
+          cache-to: type=gha,scope=server-image,mode=max
+
+      - name: Test the server image
+        run: bash docker/test-server-image.sh mumble-video-server:test
+
       # The deployable server. Built only on pushes to main or a tag - a pull request has nowhere to
       # push and no business publishing an image. Tagged dev-latest for main and the version for a tag,
       # plus the commit sha so any image can be traced back to what produced it. The same tags also go

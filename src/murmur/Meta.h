@@ -229,6 +229,9 @@ public:
 	void initPBKDF2IterationCount();
 
 	void bootAll(const ::mumble::db::ConnectionParameter &connectionParam, bool createDefaultInstance);
+	/// Creates the default server instance if no server is set to boot, as the first start of a fresh
+	/// database does.
+	void createDefaultInstanceIfMissing();
 	bool boot(const ::mumble::db::ConnectionParameter &connectionParam, unsigned int);
 	bool banCheck(const QHostAddress &);
 

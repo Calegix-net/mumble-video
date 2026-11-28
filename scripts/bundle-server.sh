@@ -2,8 +2,8 @@
 # Stages the built server binary into a directory that docker/Dockerfile.server can be built against.
 #
 # Run from inside the Linux build container (docker/Dockerfile), with the project already built at
-# BUILD_DIR. Produces OUT_DIR/bin/mumble-server and OUT_DIR/lib, plus the runtime image's default config
-# and entrypoint copied from SRC_DIR/docker. The runtime image resolves most shared libraries the binary
+# BUILD_DIR. Produces OUT_DIR/bin/mumble-server and OUT_DIR/lib, plus the runtime image's option list
+# (SRC_DIR/auxiliary_files/mumble-server.ini) and entrypoint (SRC_DIR/docker). The runtime image resolves most shared libraries the binary
 # needs from its own dnf packages; ZeroC Ice is not packaged by Fedora, so when the server was built with
 # Ice the libraries it links (from build-ice.sh) are staged into OUT_DIR/lib.
 set -euo pipefail
@@ -20,9 +20,9 @@ fi
 mkdir -p "${OUT_DIR}/bin" "${OUT_DIR}/lib"
 cp "${BUILD_DIR}/mumble-server" "${OUT_DIR}/bin/mumble-server"
 
-# The runtime image's default config and entrypoint (docker/Dockerfile.server COPYs these from the staging
+# The runtime image's option list and entrypoint (docker/Dockerfile.server COPYs these from the staging
 # dir, since its build context is OUT_DIR, not the source tree).
-cp "${SRC_DIR}/docker/mumble-server.docker.ini" "${OUT_DIR}/mumble-server.ini.default"
+cp "${SRC_DIR}/auxiliary_files/mumble-server.ini" "${OUT_DIR}/bare_config.ini"
 cp "${SRC_DIR}/docker/docker-entrypoint.sh" "${OUT_DIR}/docker-entrypoint.sh"
 
 # Each libIce*.so.37 the binary resolves, copied under its soname. -L follows the soname symlink.

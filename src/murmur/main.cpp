@@ -625,6 +625,17 @@ int main(int argc, char **argv) {
 		}
 #endif
 
+		if (!supw.isNull() || disableSu) {
+			// On a fresh database the default server, and with it the SuperUser account, only comes into
+			// existence on the first boot, which then gives SuperUser a random password. Writing the password
+			// before that updated no row at all, yet still reported success, so a password set before the
+			// first start (as container entrypoints do) never took. Create the server now, as that boot would.
+			meta->createDefaultInstanceIfMissing();
+			if (!meta->dbWrapper.serverExists(sunum)) {
+				qFatal("There is no server with ID %u", sunum);
+			}
+		}
+
 		if (!supw.isNull()) {
 			if (supw.isEmpty()) {
 				qFatal("Superuser password can not be empty");
