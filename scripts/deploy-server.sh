@@ -3,12 +3,15 @@
 # deploy or for every update. Configuration is by environment variable so the same script works on any
 # host:
 #
-#   IMAGE      full image ref to run        (default: ghcr.io/calegix-net/mumble-video-server:dev-latest)
+#   IMAGE      full image ref to run        (default: docker.io/mcnugit/mumble-video-server:dev-latest)
 #   NAME       container name               (default: mumble-fork-server)
 #   DATA_DIR   host dir holding the .ini    (default: $HOME/mumble-fork/server-data)
 #
 # The data directory must contain mumble-server.ini; it is mounted at /data, where the image's
-# entrypoint expects it. Host networking is used so UDP source addresses match the client's flow.
+# entrypoint picks it up as the config. Host networking is used so UDP source addresses match the
+# client's flow. PUID=0 keeps the server as the container's root, which under rootless podman is the
+# deploying user, so the image does not hand the data directory to a subordinate uid (10000 by default)
+# and the ini and database stay editable from the host.
 set -euo pipefail
 
 # Host networking means the HOST's socket limits apply to the server's UDP socket. The server asks
@@ -27,7 +30,7 @@ for k in net.core.rmem_max net.core.wmem_max; do
     fi
 done
 
-IMAGE="${IMAGE:-ghcr.io/calegix-net/mumble-video-server:dev-latest}"
+IMAGE="${IMAGE:-docker.io/mcnugit/mumble-video-server:dev-latest}"
 NAME="${NAME:-mumble-fork-server}"
 DATA_DIR="${DATA_DIR:-$HOME/mumble-fork/server-data}"
 
@@ -53,6 +56,7 @@ podman run -d \
     --name "${NAME}" \
     --network=host \
     --restart unless-stopped \
+    -e PUID=0 -e PGID=0 \
     -v "${DATA_DIR}:/data:z" \
     "${IMAGE}"
 

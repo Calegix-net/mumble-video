@@ -61,8 +61,23 @@ Grab a [release](https://github.com/Calegix-net/mumble-video/releases): each car
 a flatpak, a Windows wizard installer (`mumble-video-setup.exe`), an MSI for deployment tooling, a
 portable Windows zip, the server binary, and checksums. Versioned tags are the stable line;
 `dev-latest` is a rolling prerelease rebuilt from every green push to main. Every Linux bundle
-contains `BUILD-INFO.txt` naming the exact commit it was built from. The server is also published as
-a container image, `ghcr.io/calegix-net/mumble-video-server`.
+contains `BUILD-INFO.txt` naming the exact commit it was built from.
+
+The server is also published as a container image, `mcnugit/mumble-video-server` on Docker Hub
+(`dev-latest`, `sha-<commit>`, and `<version>` + `latest` for releases). It is a drop-in for the
+official `mumblevoip/mumble-server` image: the same `/data` volume, ports, `MUMBLE_CONFIG_*`
+variables, `/run/secrets` files, `PUID`/`PGID` and `MUMBLE_*` switches, so a run line or compose file
+written for that image works with only the image name changed
+([docker/test-server-image.sh](docker/test-server-image.sh) checks the documented usages in CI):
+
+```sh
+docker run -d --name mumble-server -p 64738:64738/tcp -p 64738:64738/udp \
+  -v mumble-data:/data -e MUMBLE_SUPERUSER_PASSWORD=change-me mcnugit/mumble-video-server:dev-latest
+```
+
+Under rootless podman, run it with `--network=host` instead of `-p`: podman's port forwarder (pasta)
+drops video bursts. Not carried over from the official image: the `-acme` variant and arm images
+(amd64 only for now).
 
 Server hosts should raise the kernel's UDP buffer limits, or keyframe bursts overflow the socket
 and viewers see black patches:
