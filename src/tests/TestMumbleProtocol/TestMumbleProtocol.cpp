@@ -260,6 +260,46 @@ private slots:
 		do_test_audio< Mumble::Protocol::Role::Server, Mumble::Protocol::Role::Client >();
 	}
 
+	// A packet too big to encode must leave nothing behind to send. The encoder keeps one buffer for every
+	// packet it builds, and the server shares one encoder between all its users, so a failed preparation that
+	// kept the previous packet's sizes would send that packet - someone else's voice - in its place.
+	void test_audio_failed_preparation_sends_nothing() {
+		for (const Version::full_t version : { Version::fromComponents(1, 4, 0), Version::fromComponents(1, 5, 0) }) {
+			Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > encoder(version);
+
+			const std::vector< Mumble::Protocol::byte > earlierVoice(40, 0x5A);
+			Mumble::Protocol::AudioData earlier;
+			earlier.senderSession   = 7;
+			earlier.frameNumber     = 1;
+			earlier.payload         = earlierVoice;
+			earlier.targetOrContext = Mumble::Protocol::AudioContext::NORMAL;
+
+			QVERIFY(encoder.prepareAudioPacket(earlier));
+			QVERIFY(!encoder.updateAudioPacket(earlier).empty());
+
+			const std::vector< Mumble::Protocol::byte > tooMuch(Mumble::Protocol::MAX_UDP_PACKET_SIZE, 0x41);
+			Mumble::Protocol::AudioData oversized = earlier;
+			oversized.senderSession               = 9;
+			oversized.payload                     = tooMuch;
+
+			QVERIFY(!encoder.prepareAudioPacket(oversized));
+			QVERIFY(encoder.updateAudioPacket(oversized).empty());
+
+			oversized.containsPositionalData = true;
+			oversized.position               = { 1.0f, 2.0f, 3.0f };
+
+			QVERIFY(!encoder.prepareAudioPacket(oversized));
+			encoder.addPositionalData(oversized);
+			QVERIFY(encoder.updateAudioPacket(oversized).empty());
+
+			QVERIFY(encoder.encodeAudioPacket(oversized).empty());
+
+			// And it goes on working for the next packet that fits.
+			QVERIFY(encoder.prepareAudioPacket(earlier));
+			QVERIFY(!encoder.updateAudioPacket(earlier).empty());
+		}
+	}
+
 	void test_preEncode_audio_context() {
 		Mumble::Protocol::TestAudioEncoder< Mumble::Protocol::Role::Server > encoder;
 

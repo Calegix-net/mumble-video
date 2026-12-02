@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <set>
+#include <string>
 #include <vector>
 
 using namespace Mumble::Protocol;
@@ -198,6 +199,20 @@ struct TestClient {
 		sendOnAudioChannel(encoder.encodeAudioPacket(voice));
 	}
 
+	/// Sends one plaintext through the TCP voice tunnel, the way a client without a UDP path talks.
+	void sendOverTunnel(std::span< const byte > plaintext) {
+		QByteArray packet;
+		packet.resize(static_cast< int >(6 + plaintext.size()));
+
+		auto *raw                               = reinterpret_cast< unsigned char * >(packet.data());
+		*reinterpret_cast< quint16 * >(raw)     = qToBigEndian(static_cast< quint16 >(TCPMessageType::UDPTunnel));
+		*reinterpret_cast< quint32 * >(raw + 2) = qToBigEndian(static_cast< quint32 >(plaintext.size()));
+		memcpy(raw + 6, plaintext.data(), plaintext.size());
+
+		tcp.write(packet);
+		tcp.flush();
+	}
+
 	/// Collects UDP for a while, returning how many voice packets from @p senderSession decrypted and
 	/// decoded under this client's own framing.
 	int drainVoice(std::uint32_t senderSession, int milliseconds) {
@@ -298,6 +313,27 @@ struct TestClient {
 	}
 };
 
+/// The plaintext of one voice packet carrying @p opusBytes of Opus data, built field by field rather than with
+/// UDPAudioEncoder so that it can be bigger than anything a real client sends.
+std::vector< byte > handmadeVoice(std::size_t opusBytes, bool toServerLoopback) {
+	MumbleUDP::Audio audio;
+
+	if (toServerLoopback) {
+		audio.set_target(ReservedTargetIDs::SERVER_LOOPBACK);
+	}
+
+	audio.set_frame_number(1);
+	audio.set_opus_data(std::string(opusBytes, 'A'));
+
+	std::string body;
+	audio.SerializeToString(&body);
+
+	std::vector< byte > plaintext(1, static_cast< byte >(UDPMessageType::Audio));
+	plaintext.insert(plaintext.end(), body.begin(), body.end());
+
+	return plaintext;
+}
+
 } // namespace
 
 class TestVideoCall : public QObject {
@@ -321,6 +357,8 @@ private slots:
 	void aReleaseFromBeforeTheAdvertisementStillSpeaksVideo();
 	void theServerAdvertisesVideoAndItsLimits();
 	void theVideoLimitsAreEnforced();
+	void anOversizedVoicePacketCarriesNobodyElsesVoice();
+	void aVoicePacketTooBigToRelayCarriesNobodyElsesVoice();
 
 private:
 	QTemporaryDir m_dir;
@@ -1032,6 +1070,120 @@ void TestVideoCall::theVideoLimitsAreEnforced() {
 	QVERIFY2(nextAnnouncement(relayed, 5000), "a sharer's second stream was refused");
 	QCOMPARE(relayed.session(), alice.session);
 	QCOMPARE(relayed.stream_id(), 23u);
+}
+
+void TestVideoCall::anOversizedVoicePacketCarriesNobodyElsesVoice() {
+	// The UDP socket reads datagrams up to the video limit, longer than any voice packet. A voice packet that
+	// long, sent to the server's loopback target, used to be accepted and fail to re-encode. A release build
+	// then answered with whatever the server's shared encoder had built last - the previous speaker's voice,
+	// from any channel - and a debug build stopped on an assertion.
+	TestClient ivan;
+	TestClient judy;
+
+	QVERIFY(ivan.connectAndAuthenticate("ivan-oversized", m_port));
+	QVERIFY(judy.connectAndAuthenticate("judy-speaker", m_port));
+
+	// The server sends voice over UDP only to someone it has had voice from over UDP.
+	ivan.sendVoice(1);
+	judy.sendVoice(1);
+	QThread::msleep(300);
+	ivan.drainVoice(judy.session, 300);
+	judy.drainVoice(ivan.session, 300);
+
+	// Judy speaks, so the last packet the server built is hers, and then she is silent.
+	for (std::uint64_t frame = 2; frame < 6; ++frame) {
+		judy.sendVoice(frame);
+	}
+	QVERIFY2(ivan.drainVoice(judy.session, 800) >= 1, "judy's voice did not arrive in the first place");
+
+	const std::vector< byte > oversized = handmadeVoice(1150, true);
+	QVERIFY(oversized.size() > MAX_UDP_PACKET_SIZE);
+	QVERIFY(oversized.size() + 4 + 1 <= MAX_MEDIA_DATAGRAM_SIZE);
+
+	for (int i = 0; i < 5; ++i) {
+		ivan.sendOnAudioChannel(oversized);
+		QThread::msleep(40);
+	}
+	QCOMPARE(ivan.drainVoice(judy.session, 1000), 0);
+
+	// The server is still up, and the loopback still works for a packet of an honest size.
+	std::vector< byte > opus(40, 0x42);
+	UDPAudioEncoder< Role::Client > encoder(CLIENT_PROTOCOL);
+	AudioData echo;
+	echo.payload         = { opus.data(), opus.size() };
+	echo.frameNumber     = 7;
+	echo.targetOrContext = ReservedTargetIDs::SERVER_LOOPBACK;
+	ivan.sendOnAudioChannel(encoder.encodeAudioPacket(echo));
+	QVERIFY2(ivan.drainVoice(ivan.session, 1000) >= 1, "an ordinary loopback packet was not echoed");
+}
+
+void TestVideoCall::aVoicePacketTooBigToRelayCarriesNobodyElsesVoice() {
+	// Voice packets of up to 1024 bytes are accepted over UDP and through the TCP tunnel. One with no target
+	// that is exactly that long grows by the sender's session when the server re-encodes it, so it no longer
+	// fits. A release build used to relay that encoder's previous packet in its place, and a debug build
+	// stopped on an assertion.
+	TestClient kate;
+	TestClient leo;
+	TestClient mia;
+
+	QVERIFY(kate.connectAndAuthenticate("kate-speaker", m_port));
+	QVERIFY(leo.connectAndAuthenticate("leo-too-big", m_port));
+	QVERIFY(mia.connectAndAuthenticate("mia-listener", m_port));
+
+	mia.sendVoice(1);
+	QThread::msleep(300);
+	mia.drainVoice(kate.session, 300);
+
+	std::vector< byte > tooBig;
+	for (std::size_t opusBytes = 980; opusBytes < MAX_UDP_PACKET_SIZE; ++opusBytes) {
+		std::vector< byte > candidate = handmadeVoice(opusBytes, false);
+
+		if (candidate.size() == MAX_UDP_PACKET_SIZE) {
+			tooBig = std::move(candidate);
+			break;
+		}
+	}
+	QVERIFY(!tooBig.empty());
+
+	std::vector< byte > opus(40, 0x42);
+	UDPAudioEncoder< Role::Client > encoder(CLIENT_PROTOCOL);
+	AudioData voice;
+	voice.payload       = { opus.data(), opus.size() };
+	std::uint64_t frame = 1;
+
+	// The server has one encoder for UDP and another for the tunnel. Each path is tried right after Kate has
+	// spoken on it, so the last packet that path's encoder built is hers.
+	QString leaked;
+	for (const bool tunnel : { false, true }) {
+		for (int i = 0; i < 4; ++i) {
+			voice.frameNumber                    = frame++;
+			const std::span< const byte > packet = encoder.encodeAudioPacket(voice);
+
+			if (tunnel) {
+				kate.sendOverTunnel(packet);
+			} else {
+				kate.sendOnAudioChannel(packet);
+			}
+		}
+		QVERIFY2(mia.drainVoice(kate.session, 800) >= 1, "kate's voice did not arrive (has the server stopped?)");
+
+		for (int i = 0; i < 5; ++i) {
+			if (tunnel) {
+				leo.sendOverTunnel(tooBig);
+			} else {
+				leo.sendOnAudioChannel(tooBig);
+			}
+			QThread::msleep(40);
+		}
+		leaked += QStringLiteral("%1 %2; ")
+					  .arg(tunnel ? QStringLiteral("tunnel") : QStringLiteral("udp"))
+					  .arg(mia.drainVoice(kate.session, 1000));
+	}
+	QCOMPARE(leaked, QStringLiteral("udp 0; tunnel 0; "));
+
+	// The server is still up and relaying voice.
+	kate.sendVoice(frame);
+	QVERIFY2(mia.drainVoice(kate.session, 1000) >= 1, "the server stopped relaying voice");
 }
 
 QTEST_MAIN(TestVideoCall)

@@ -189,8 +189,11 @@ namespace Protocol {
 		 * from the audio packet.
 		 *
 		 * @param data The AudioData to encode (partially!)
+		 * @return Whether the packet could be prepared. If it could not (it is too big to encode), there is
+		 * no packet: addPositionalData does nothing and updateAudioPacket returns an empty span until the
+		 * next successful call.
 		 */
-		void prepareAudioPacket(const AudioData &data);
+		bool prepareAudioPacket(const AudioData &data);
 		/**
 		 * This function assumes that an audio packet has already been prepared. In that case it will encode
 		 * the "variable" part of the audio packet which contains e.g. audio context (or audio target) and
@@ -231,11 +234,11 @@ namespace Protocol {
 		std::vector< std::vector< byte > > m_preEncodedContext;
 		std::vector< std::vector< byte > > m_preEncodedVolumeAdjustment;
 
-		void prepareAudioPacket_legacy(const AudioData &data);
+		bool prepareAudioPacket_legacy(const AudioData &data);
 		std::span< const byte > updateAudioPacket_legacy(const AudioData &data);
 		void addPositionalData_legacy(const AudioData &data);
 
-		void prepareAudioPacket_protobuf(const AudioData &data);
+		bool prepareAudioPacket_protobuf(const AudioData &data);
 		std::span< const byte > updateAudioPacket_protobuf(const AudioData &data);
 		void addPositionalData_protobuf(const AudioData &data);
 

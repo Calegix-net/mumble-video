@@ -1111,6 +1111,13 @@ void Server::run() {
 				}
 				len -= 4;
 
+				// Nothing that is not video is ever longer than this: it is what every encoder produces, and all
+				// the TCP tunnel accepts. The socket reads more only because video needs it, so past this point
+				// the extra length can only be a client sending what no client makes.
+				if (static_cast< std::size_t >(len) > Mumble::Protocol::MAX_UDP_PACKET_SIZE) {
+					continue;
+				}
+
 				if (m_udpDecoder.decode(std::span< Mumble::Protocol::byte >(buffer, static_cast< std::size_t >(len)))) {
 					switch (m_udpDecoder.getMessageType()) {
 						case Mumble::Protocol::UDPMessageType::Audio: {
@@ -1492,8 +1499,11 @@ void Server::processMsg(ServerUser *u, Mumble::Protocol::AudioData audioData, Au
 
 				encoder.setProtocolVersion(currentRange.begin->getReceiver().m_version);
 
-				// We have to re-encode the "fixed" part of the audio message
-				encoder.prepareAudioPacket(audioData);
+				// We have to re-encode the "fixed" part of the audio message. If it does not fit, nothing of
+				// this packet can be sent to anyone.
+				if (!encoder.prepareAudioPacket(audioData)) {
+					return;
+				}
 
 				if (audioData.containsPositionalData) {
 					encoder.addPositionalData(audioData);

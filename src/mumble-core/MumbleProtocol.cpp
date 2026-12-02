@@ -95,10 +95,10 @@ namespace Protocol {
 			serializedSize = static_cast< std::size_t >(message.GetCachedSize());
 		}
 
-		assert(serializedSize + offset <= maxAllowedSize);
+		// Not an assertion: on a server the message is a client's voice packet being re-encoded, so a size past
+		// the limit is input to refuse, not a mistake in the caller. As an assertion it let any client stop a
+		// debug build of the server.
 		if (serializedSize + offset > maxAllowedSize) {
-			// In non-Debug builds above assertion will not fire, thus we have to explicitly catch
-			// this issue here
 			Mumble::Core::logWarning("Protobuf package size (%zu) would exceed UDP packet size limit (%zu)",
 									 serializedSize, maxAllowedSize);
 
@@ -138,12 +138,14 @@ namespace Protocol {
 	}
 
 	template< Role role > std::span< const byte > UDPAudioEncoder< role >::encodeAudioPacket(const AudioData &data) {
-		prepareAudioPacket(data);
+		if (!prepareAudioPacket(data)) {
+			return {};
+		}
 		addPositionalData(data);
 		return updateAudioPacket(data);
 	}
 
-	template< Role role > void UDPAudioEncoder< role >::prepareAudioPacket(const AudioData &data) {
+	template< Role role > bool UDPAudioEncoder< role >::prepareAudioPacket(const AudioData &data) {
 		if (this->getProtocolVersion() < PROTOBUF_INTRODUCTION_VERSION) {
 			return prepareAudioPacket_legacy(data);
 		} else {
@@ -160,6 +162,12 @@ namespace Protocol {
 	}
 
 	template< Role role > void UDPAudioEncoder< role >::addPositionalData(const AudioData &data) {
+		if (m_staticPartSize == 0) {
+			// No packet was prepared, or preparing it failed: there is nothing to add the position to, and
+			// writing it at the start of the buffer would make a packet out of whatever else is there.
+			return;
+		}
+
 		if (this->getProtocolVersion() < PROTOBUF_INTRODUCTION_VERSION) {
 			addPositionalData_legacy(data);
 		} else {
@@ -172,7 +180,7 @@ namespace Protocol {
 		m_positionalAudioSize = m_staticPartSize;
 	}
 
-	template< Role role > void UDPAudioEncoder< role >::prepareAudioPacket_legacy(const AudioData &data) {
+	template< Role role > bool UDPAudioEncoder< role >::prepareAudioPacket_legacy(const AudioData &data) {
 #ifdef MUMBLE_CORE_LEGACY_UDP
 		m_byteBuffer.resize(MAX_UDP_PACKET_SIZE);
 
@@ -237,10 +245,14 @@ namespace Protocol {
 		}
 
 		m_positionalAudioSize = m_staticPartSize;
+
+		return m_staticPartSize != 0;
 #else
 		m_staticPartSize      = 0;
 		m_positionalAudioSize = 0;
 		(void) data;
+
+		return false;
 #endif
 	}
 
@@ -294,7 +306,13 @@ namespace Protocol {
 #endif
 	}
 
-	template< Role role > void UDPAudioEncoder< role >::prepareAudioPacket_protobuf(const AudioData &data) {
+	template< Role role > bool UDPAudioEncoder< role >::prepareAudioPacket_protobuf(const AudioData &data) {
+		// From here on the previous packet is not the one being built. The buffer still holds it, so if encoding
+		// fails below, sizes that still described it would make updateAudioPacket() send it again - and on the
+		// server, whose encoder serves every user, that packet is somebody else's voice.
+		m_staticPartSize      = 0;
+		m_positionalAudioSize = 0;
+
 		// At the moment only Opus is supported in the newer Protobuf UDP protocol
 		// if the encoding is different, we automatically fall back to the legacy package format.
 		if (data.usedCodec != AudioCodec::Opus) {
@@ -323,11 +341,13 @@ namespace Protocol {
 			encodeProtobuf(m_audioMessage, m_byteBuffer, 1, MAX_UDP_PACKET_SIZE, false);
 		if (!maybeSize) {
 			Mumble::Core::logWarning("MumbleProtocol: Failed to encode fixed part of audio packet");
-			return; // Abort sending this packet
+			return false; // Abort sending this packet
 		}
 		m_staticPartSize      = maybeSize.value() + 1;
 		m_positionalAudioSize = m_staticPartSize;
 		m_byteBuffer[0]       = static_cast< byte >(UDPMessageType::Audio);
+
+		return true;
 	}
 
 	std::size_t writeSnippet(std::span< const byte > source, std::vector< byte > &destination, std::size_t offset,
