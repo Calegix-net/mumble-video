@@ -80,12 +80,13 @@ struct TestClient {
 	}
 
 	/// Reads until a message of the wanted type arrives, handling the ones that set up crypto on the way.
-	bool waitFor(TCPMessageType want, QByteArray &out, int milliseconds = 5000) {
+	/// pollMilliseconds is how long each read waits for data; 0 makes a short call return at once.
+	bool waitFor(TCPMessageType want, QByteArray &out, int milliseconds = 5000, int pollMilliseconds = 200) {
 		QElapsedTimer timer;
 		timer.start();
 
 		while (timer.elapsed() < milliseconds) {
-			if (tcp.waitForReadyRead(200)) {
+			if (tcp.waitForReadyRead(pollMilliseconds)) {
 				rx.append(tcp.readAll());
 			}
 
@@ -359,6 +360,7 @@ private slots:
 	void theVideoLimitsAreEnforced();
 	void anOversizedVoicePacketCarriesNobodyElsesVoice();
 	void aVoicePacketTooBigToRelayCarriesNobodyElsesVoice();
+	void aSharerWhoDisconnectsMidStreamIsForgotten();
 
 private:
 	QTemporaryDir m_dir;
@@ -1184,6 +1186,137 @@ void TestVideoCall::aVoicePacketTooBigToRelayCarriesNobodyElsesVoice() {
 	// The server is still up and relaying voice.
 	kate.sendVoice(frame);
 	QVERIFY2(mia.drainVoice(kate.session, 1000) >= 1, "the server stopped relaying voice");
+}
+
+void TestVideoCall::aSharerWhoDisconnectsMidStreamIsForgotten() {
+	// When a user disconnects, the server deletes their stream announcements. The UDP thread looks streams up in
+	// the same map for every video datagram it relays (videoStreamCarriesAudio), holding the voice-thread read
+	// lock, so the delete has to hold the write lock like every other change to the map. It used to run just
+	// after that lock was released: a data race on a std::map, which can crash the server. This drives that
+	// moment, one sharer leaving while another's video is being relayed. The unlocked window was a few
+	// microseconds, so this cannot promise to catch the old code; it checks that the relay and the
+	// announcements come through the disconnect intact.
+	TestClient yolanda;
+	TestClient xavier;
+	TestClient zack;
+
+	QVERIFY(yolanda.connectAndAuthenticate("yolanda-sharing", m_port));
+	QVERIFY(xavier.connectAndAuthenticate("xavier-leaving", m_port));
+	QVERIFY(zack.connectAndAuthenticate("zack-watching", m_port));
+
+	yolanda.establishUdpPath();
+	xavier.establishUdpPath();
+	zack.establishUdpPath();
+	QThread::msleep(300);
+
+	// Xavier announces first, so his entry is the root of the map once Yolanda's goes in beside it, and every
+	// lookup of Yolanda's stream starts at the node his disconnect removes.
+	MumbleProto::VideoState announcement;
+	announcement.set_stream_id(0);
+	announcement.set_active(true);
+	announcement.set_codec(MumbleProto::VideoState_Codec_VP8);
+	announcement.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+	announcement.set_width(640);
+	announcement.set_height(480);
+	xavier.sendTcp(announcement, TCPMessageType::VideoState);
+	QThread::msleep(100);
+	yolanda.sendTcp(announcement, TCPMessageType::VideoState);
+
+	MumbleProto::VideoSubscribe subscribe;
+	subscribe.set_session(yolanda.session);
+	subscribe.set_stream_id(0);
+	subscribe.set_subscribe(true);
+	zack.sendTcp(subscribe, TCPMessageType::VideoSubscribe);
+
+	QByteArray body;
+	QVERIFY2(zack.waitFor(TCPMessageType::VideoSubscribe, body), "the subscription was not confirmed");
+
+	const std::vector< byte > payload(1500, 0x5A);
+	std::uint64_t frame = 1;
+
+	const auto sendFrames = [&](int count, int pauseMilliseconds = 2) {
+		for (int i = 0; i < count; ++i, ++frame) {
+			VideoUnitHeader header;
+			header.streamID    = 0;
+			header.frameNumber = frame;
+			header.unitID      = static_cast< std::uint32_t >(frame);
+			header.isKeyframe  = true;
+			header.isFrameEnd  = true;
+			header.width       = 640;
+			header.height      = 480;
+
+			VideoFragmenter fragmenter;
+			if (!fragmenter.fragment(header, payload)) {
+				return false;
+			}
+
+			for (const std::vector< byte > &packet : fragmenter.packets()) {
+				std::vector< byte > datagram;
+				if (!yolanda.video.encrypt(packet, datagram)) {
+					return false;
+				}
+
+				yolanda.udp.writeDatagram(reinterpret_cast< const char * >(datagram.data()),
+										  static_cast< qint64 >(datagram.size()), QHostAddress::LocalHost, m_port);
+			}
+
+			QThread::msleep(static_cast< unsigned long >(pauseMilliseconds));
+		}
+
+		return true;
+	};
+
+	VideoReassembler reassembler;
+	VideoUnit unit;
+	bool complete = false;
+
+	QVERIFY(sendFrames(10));
+	QVERIFY2(zack.drainVideo(reassembler, yolanda.session, unit, complete, 500) > 0,
+			 "yolanda's video did not arrive in the first place");
+
+	// Xavier leaves mid-stream, as abruptly as a dropped connection. Yolanda's video keeps coming until Zack is
+	// told Xavier left, which the server sends just before it deletes his announcements, and for 200 frames
+	// more. They go out in bursts with no pause, so the UDP thread has a backlog and is busy looking streams
+	// up on both sides of the delete.
+	xavier.tcp.abort();
+
+	bool told = false;
+	for (int i = 0; i < 500 && !told; ++i) {
+		QVERIFY(sendFrames(20, 0));
+
+		QByteArray body;
+		MumbleProto::UserRemove removal;
+		told = zack.waitFor(TCPMessageType::UserRemove, body, 1, 0)
+			   && removal.ParseFromArray(body.constData(), static_cast< int >(body.size()))
+			   && removal.session() == xavier.session;
+	}
+	QVERIFY2(told, "the server never said that xavier left");
+	QVERIFY(sendFrames(200, 0));
+
+	// And the relay still works: what piled up meanwhile is cleared, and fresh frames arrive.
+	zack.drainVideo(reassembler, yolanda.session, unit, complete, 300);
+	QVERIFY(sendFrames(10));
+	QVERIFY2(zack.drainVideo(reassembler, yolanda.session, unit, complete, 1500) > 0,
+			 "the server stopped relaying video");
+
+	// And Xavier's stream is forgotten: a newcomer hears of Yolanda's and nothing else.
+	TestClient wendy;
+	QVERIFY(wendy.connectAndAuthenticate("wendy-later", m_port));
+
+	std::set< unsigned int > announced;
+	QByteArray state;
+
+	while (wendy.waitFor(TCPMessageType::VideoState, state, 1000)) {
+		MumbleProto::VideoState relayed;
+		QVERIFY(relayed.ParseFromArray(state.constData(), static_cast< int >(state.size())));
+
+		if (relayed.active()) {
+			announced.insert(relayed.session());
+		}
+	}
+
+	QVERIFY2(announced.count(yolanda.session) == 1, "the remaining stream was not announced");
+	QVERIFY2(announced.count(xavier.session) == 0, "the departed sharer's stream was still announced");
 }
 
 QTEST_MAIN(TestVideoCall)

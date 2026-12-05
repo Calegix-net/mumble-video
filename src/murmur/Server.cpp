@@ -2299,18 +2299,20 @@ void Server::connectionClosed(QAbstractSocket::SocketError err, const QString &r
 
 		if (old)
 			old->removeUser(u);
+
+		// Drop their stream announcements (the router dropped their streams and subscriptions above). Sessions
+		// are recycled from qqIds below, so leaving stale entries behind would attach them to whoever inherits
+		// the number next. Under this lock: the UDP thread looks streams up in this map for every video
+		// datagram it relays (videoStreamCarriesAudio), holding the read lock, and a std::map changed while
+		// another thread reads it can crash the server.
+		for (auto it = m_videoAnnouncements.begin(); it != m_videoAnnouncements.end();) {
+			it = it->first.first == u->uiSession ? m_videoAnnouncements.erase(it) : std::next(it);
+		}
 	}
 
 	if (old && old->bTemporary && old->qlUsers.isEmpty()) {
 		auto func_ptr = std::mem_fn< void(unsigned int) >(&Server::removeChannel);
 		QCoreApplication::instance()->postEvent(this, new ExecEvent(std::bind(func_ptr, this, old->iId)));
-	}
-
-	// Drop their streams and their subscriptions. Sessions are recycled from qqIds below, so leaving
-	// stale entries behind would attach them to whoever inherits the number next.
-
-	for (auto it = m_videoAnnouncements.begin(); it != m_videoAnnouncements.end();) {
-		it = it->first.first == u->uiSession ? m_videoAnnouncements.erase(it) : std::next(it);
 	}
 
 	if (u->uiSession > 0 && u->uiSession < iMaxUsers * 2)
