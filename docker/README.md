@@ -13,7 +13,7 @@ From the root of the source tree:
 docker build -t mumble-build -f docker/Dockerfile docker/
 ```
 
-The image is based on `fedora:42`. To use a different base, pass `--build-arg BASE_IMAGE=...`, though
+The image is based on `fedora:44`. To use a different base, pass `--build-arg BASE_IMAGE=...`, though
 note that the package names in the `Dockerfile` are Fedora-specific and would need adjusting for a
 Debian-derived base.
 

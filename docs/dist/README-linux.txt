@@ -47,10 +47,12 @@ cameras, or a virtual one.
 
 REQUIREMENTS
 ------------
-Linux x86_64, glibc 2.41 or newer (built on Fedora 42). The bundle includes Qt 6, its multimedia
-backend, libvpx, protobuf and OpenSSL. Screen capture also requires host PipeWire and a working
-XDG desktop portal with ScreenCast support. See BUILD-INFO.txt for this build's source revision.
-See the download page for the available Windows packages. There is no macOS build.
+Linux x86_64, glibc 2.43 or newer (built on Fedora 44): Fedora 44, Ubuntu 26.04 or later, or a rolling
+distribution. On an older system, such as Debian 13 or Ubuntu 24.04, use mumble-video.flatpak from the
+same release instead. The bundle includes Qt 6, its multimedia backend, libvpx, protobuf and OpenSSL.
+Screen capture also requires host PipeWire and a working XDG desktop portal with ScreenCast support.
+See BUILD-INFO.txt for this build's source revision. See the download page for the available Windows
+packages. There is no macOS build.
 
 WHAT IS DIFFERENT FROM UPSTREAM MUMBLE
 --------------------------------------

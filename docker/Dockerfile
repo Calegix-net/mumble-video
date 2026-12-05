@@ -13,7 +13,7 @@
 # but which that document does not mention: SOCI builds one backend per database it detects, and
 # CMake configuration fails outright if the MySQL client library is missing.
 
-ARG BASE_IMAGE=fedora:42
+ARG BASE_IMAGE=fedora:44
 FROM ${BASE_IMAGE}
 
 RUN dnf install -y --setopt=install_weak_deps=False \

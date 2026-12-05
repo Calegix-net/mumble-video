@@ -9,7 +9,7 @@
 # Windows client out of the same Linux container as everything else. Fedora packages MinGW builds of Qt 6
 # (including Multimedia, which the camera needs), OpenSSL, Protobuf, Boost and Opus; libvpx is the one
 # dependency it does not ship, so it is built from source below.
-FROM fedora:42
+FROM fedora:44
 
 RUN dnf install -y --setopt=install_weak_deps=False \
         mingw64-gcc mingw64-gcc-c++ mingw64-binutils \
@@ -22,9 +22,34 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         yasm nasm diffutils file findutils which perl gcc \
     && dnf clean all
 
+# OpenSSL, replacing Fedora's MinGW build: Fedora packages 3.2.4 for MinGW in every release up to
+# rawhide, and the 3.2 series stopped getting fixes on 2025-11-23. 3.5 is the long-term support series.
+# It keeps the DLL names (libcrypto-3-x64.dll, libssl-3-x64.dll) and the 3.x ABI, so the Fedora Qt built
+# against 3.2 loads it unchanged.
+#
+# OSSL_WINCTX: a Windows OpenSSL reads its config file and loads modules from directories fixed when it
+# is built, and a cross-build's are Linux paths (/usr/x86_64-w64-mingw32/...), which Windows reads as
+# C:\usr\x86_64-w64-mingw32\..., a folder any local user may create. A config file put there would be
+# read by every Mumble Video on the machine, and a config file can load a DLL. With OSSL_WINCTX those
+# directories come from a registry key under HKEY_LOCAL_MACHINE instead, which only an administrator can
+# write and nothing here sets: no config file is read, and modules load only from where the client
+# points (see loadLegacyProvider() in Cert.cpp).
+ARG OPENSSL_VERSION=openssl-3.5.10
+RUN git clone --depth 1 --branch ${OPENSSL_VERSION} https://github.com/openssl/openssl /tmp/openssl \
+    && cd /tmp/openssl \
+    && ./Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- \
+         --prefix=/usr/x86_64-w64-mingw32/sys-root/mingw --libdir=lib \
+         shared no-tests -DOSSL_WINCTX=MumbleVideo \
+    && make -j"$(nproc)" \
+    && make install_sw \
+    && rm -rf /tmp/openssl
+
 # libvpx, cross-built for MinGW. Its own configure script handles this properly, which is simpler and
-# more reliable than trying to coax CMake into it.
-ARG VPX_VERSION=v1.15.0
+# more reliable than trying to coax CMake into it. --size-limit makes the decoder refuse a frame bigger
+# than any picture the client shows (MAX_DECODED_FRAME_WIDTH/HEIGHT in src/mumble/VideoEncoder.h) before
+# allocating for it. VpxFrameBufferPool in VpxCodec.cpp guards the same thing in every build; this is the
+# second line here, where libvpx is ours to configure.
+ARG VPX_VERSION=v1.17.0
 RUN git clone --depth 1 --branch ${VPX_VERSION} https://chromium.googlesource.com/webm/libvpx /tmp/libvpx \
     && cd /tmp/libvpx \
     && CROSS=x86_64-w64-mingw32- ./configure \
@@ -32,6 +57,7 @@ RUN git clone --depth 1 --branch ${VPX_VERSION} https://chromium.googlesource.co
          --prefix=/usr/x86_64-w64-mingw32/sys-root/mingw \
          --disable-examples --disable-tools --disable-docs --disable-unit-tests \
          --enable-vp8 --enable-vp9 --enable-static --disable-shared \
+         --size-limit=3840x2160 \
     && make -j"$(nproc)" \
     && make install \
     && rm -rf /tmp/libvpx
@@ -82,6 +108,8 @@ RUN git clone --depth 1 --branch ${POCO_VERSION} https://github.com/pocoproject/
 
 # libsndfile, which the client requires unconditionally for recording. Fedora packages no mingw64 build
 # of it, but it does package everything it wants to link against, so only libsndfile itself is built here.
+# CMAKE_POLICY_VERSION_MINIMUM because 1.2.2, still its latest release, asks for CMake 3.1, and CMake 4
+# (Fedora 44 on) refuses anything older than 3.5 unless told what to assume instead.
 ARG SNDFILE_VERSION=1.2.2
 RUN git clone --depth 1 --branch ${SNDFILE_VERSION} https://github.com/libsndfile/libsndfile /tmp/sndfile \
     && cmake -S /tmp/sndfile -B /tmp/sndfile-build \
@@ -89,6 +117,7 @@ RUN git clone --depth 1 --branch ${SNDFILE_VERSION} https://github.com/libsndfil
          -DCMAKE_INSTALL_PREFIX=/usr/x86_64-w64-mingw32/sys-root/mingw \
          -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
          -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DENABLE_MPEG=OFF \
+         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     && cmake --build /tmp/sndfile-build -j"$(nproc)" && cmake --install /tmp/sndfile-build \
     && rm -rf /tmp/sndfile /tmp/sndfile-build
 

@@ -6,7 +6,7 @@
 # This is deliberately not the upstream flatpak-github-actions image: that image only publishes KDE
 # runtimes up to 6.7, and the manifest targets a newer one. Pinning the runtime to whatever a CI image happens
 # to offer is the wrong way round.
-FROM fedora:42
+FROM fedora:44
 
 RUN dnf install -y --setopt=install_weak_deps=False \
         flatpak flatpak-builder git git-lfs zip elfutils \

@@ -9,7 +9,9 @@
 #
 # Configured exactly like the official image (mumblevoip/mumble-server): see docker-entrypoint.sh, and
 # docker/test-server-image.sh for the documented usages it is checked against.
-FROM fedora:42
+# The same Fedora release as the build image (docker/Dockerfile): the server binary is linked against its
+# libraries, and these are their runtime packages.
+FROM fedora:44
 
 LABEL org.opencontainers.image.title="Mumble video server" \
       org.opencontainers.image.description="Low-latency voice + video/screen-share Mumble server (video-enabled fork)" \

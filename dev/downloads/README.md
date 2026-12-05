@@ -10,7 +10,7 @@ verify their hashes, then move that directory into place before updating
 range requests after publishing; do not change unrelated Traefik routes.
 
 The source branch is `Calegix-net/mumble-video:fix/video-review`. Linux builds use
-`docker/Dockerfile` (Fedora 42, glibc 2.41); Windows builds use
+`docker/Dockerfile` (Fedora 44, glibc 2.43); Windows builds use
 `docker/Dockerfile.windows`. Run the CTest suite and package the matching runtime
 libraries with the repository's bundle scripts. Write the source commit and binary
 SHA-256 into each bundle's `BUILD-INFO.txt`.
