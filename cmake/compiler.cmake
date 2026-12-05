@@ -69,6 +69,19 @@ elseif(UNIX OR MINGW)
 		"-fvisibility=hidden"
 	)
 
+	# GCC 16 warns when a class is defined after a SFINAE check in the same translation unit has found it
+	# incomplete. Qt's metatype code makes that check on purpose (QtPrivate::IsComplete in qmetatype.h),
+	# for every pointer type a signal, slot or property names, and AUTOMOC compiles all of a target's moc
+	# files as one translation unit (mocs_compilation.cpp). So a class one header only forward-declares
+	# and a later header defines - User, Server and TextMessage among them - trips it, and with warnings
+	# as errors the build stops. The trait is Qt's, its answer only decides how early a metatype is
+	# registered, and older compilers do not know the warning at all, hence the probe. C++ only: given to
+	# the C compiler too, the option is a warning of its own.
+	check_cxx_compiler_flag("-Wsfinae-incomplete" MUMBLE_HAVE_WSFINAE_INCOMPLETE)
+	if(MUMBLE_HAVE_WSFINAE_INCOMPLETE)
+		add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wno-sfinae-incomplete>")
+	endif()
+
 	if(optimize)
 		add_compile_options(
 			"-march=native"

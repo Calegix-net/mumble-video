@@ -8,6 +8,15 @@
 
 #include "win.h"
 
+// mingw-w64 13 (Fedora 44's) declares both IReference<BYTE> and IReference<boolean> in
+// windows.foundation.h, and in C++ both are IReference<unsigned char>, so including it at all fails with
+// "redefinition of 'struct ABI::Windows::Foundation::IReference<unsigned char>'". Nothing here uses either.
+// Marking the BYTE one as already declared skips it and leaves the type declared once; a header without
+// the duplicate never tests this macro.
+#ifdef __MINGW32__
+#	define ____FIReference_1_BYTE_INTERFACE_DEFINED__
+#endif
+
 #include <eventtoken.h>
 #include <inspectable.h>
 #include <windows.foundation.h>
