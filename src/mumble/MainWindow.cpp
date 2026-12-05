@@ -3171,6 +3171,7 @@ void MainWindow::openUrl(const QUrl &url) {
 	if (name.isEmpty())
 		name = QString::fromLatin1("%1@%2").arg(user).arg(host);
 
+	keepSurvivingSharesOnlyFor(host, port, user);
 	recreateServerHandler();
 
 	Global::get().s.qsLastServer = name;
@@ -5905,6 +5906,31 @@ void MainWindow::stopAllSharesLocally() {
 	}
 }
 
+void MainWindow::keepSurvivingSharesOnlyFor(const QString &host, unsigned short port, const QString &user) {
+	if (!m_sharesSurvivingReconnect) {
+		return;
+	}
+
+	QString droppedHost, droppedUser, droppedPassword;
+	unsigned short droppedPort = 0;
+
+	if (Global::get().sh) {
+		Global::get().sh->getConnectionInfo(droppedHost, droppedPort, droppedUser, droppedPassword);
+	}
+
+	// Host names compare without case, as DNS does. The same server under another name (its IP address, an
+	// alias) counts as a different one: a stopped share costs a click to start again, a share announced
+	// where the user did not mean to share costs their privacy.
+	if (host.compare(droppedHost, Qt::CaseInsensitive) == 0 && port == droppedPort && user == droppedUser) {
+		return;
+	}
+
+	Global::get().l->log(Log::Warning, tr("Your camera and screen shares were stopped. They were waiting to resume on "
+										  "%1, not on the server you are connecting to now.")
+										   .arg(Log::msgColor(droppedHost.toHtmlEscaped(), Log::Server)));
+	stopAllSharesLocally();
+}
+
 void MainWindow::setServerSpeaksVideo(bool speaks) {
 	m_serverSpeaksVideo = speaks;
 
@@ -6273,6 +6299,7 @@ void MainWindow::openServerConnectDialog(bool autoconnect) {
 		res = QDialog::Rejected;
 
 	if (res == QDialog::Accepted) {
+		keepSurvivingSharesOnlyFor(cd->qsServer, cd->usPort, cd->qsUsername);
 		recreateServerHandler();
 		qsDesiredChannel = QString();
 		rtLast           = MumbleProto::Reject_RejectType_None;

@@ -329,6 +329,10 @@ protected:
 	bool m_sharesSurvivingReconnect = false;
 	/// Stops camera, screen and screen-audio capture without announcing anything (there is no connection).
 	void stopAllSharesLocally();
+	/// For a connection the user starts while shares wait to resume (m_sharesSurvivingReconnect): they are
+	/// kept only if it goes back to the server that dropped, as the same user. Anything else stops them, so a
+	/// share is never announced on a server the user did not choose to share on.
+	void keepSurvivingSharesOnlyFor(const QString &host, unsigned short port, const QString &user);
 	void reannounceSharesAfterReconnect();
 	/// Whether the server this client is connected to speaks video, as its first ServerConfig said (see
 	/// Feature in Mumble.proto). False until that arrives, and between connections, so every video control
