@@ -12,10 +12,12 @@
 #include <QtGui/QImage>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 struct vpx_codec_ctx;
 struct vpx_image;
+struct VpxFrameBufferPool;
 
 /// Which libvpx codec a VpxEncoder/VpxDecoder uses.
 enum class VpxCodec {
@@ -213,6 +215,10 @@ protected:
 	// Atomic because decode() replaces it on the decode thread while isValid() is asked on the GUI's.
 	std::atomic< vpx_codec_ctx * > m_context{ nullptr };
 	VpxCodec m_codec         = VpxCodec::VP8;
+
+	/// Where VP9 decodes into, so that a buffer bigger than any picture this client shows is refused before
+	/// libvpx allocates it (see VpxCodec.cpp). Made with the context and destroyed after it.
+	std::unique_ptr< VpxFrameBufferPool > m_frameBuffers;
 
 	/// A cached libswscale context for I420 to RGB32, kept across frames because building one costs far
 	/// more than using it. Held as void* so that this header does not pull in FFmpeg: most of the

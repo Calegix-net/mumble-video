@@ -23,9 +23,90 @@ extern "C" {
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
+
+/// The memory VP9 decodes into, handed to libvpx through its frame buffer callbacks.
+///
+/// Left to itself libvpx allocates for whatever size a frame's header declares as soon as it has read
+/// it - before the frame is decoded, before any picture comes out to be checked - and keeps the buffers
+/// for later frames to refer to. The check before decoding reads only the first frame of a packet, so a
+/// few bytes of a later one could hold a viewer's decoder at hundreds of megabytes. Here a buffer bigger
+/// than any picture this client shows is refused, and the frame fails to decode instead.
+///
+/// Otherwise this does what libvpx's own pool does (vp9_frame_buffers.c): buffers are zeroed when
+/// allocated, which libvpx requires, and kept for reuse until the decoder is destroyed.
+struct VpxFrameBufferPool {
+	/// What a MAX_DECODED_FRAME_WIDTH by MAX_DECODED_FRAME_HEIGHT 4:2:0 picture takes in libvpx's layout,
+	/// with the widest border it uses anywhere (160 pixels; the decoder's own is 32) and its alignment,
+	/// doubled so that a change in that layout cannot turn away a picture this client would show.
+	static constexpr std::size_t MAX_BYTES = 2 * (std::size_t{ MAX_DECODED_FRAME_WIDTH } + 2 * 160 + 32)
+											 * (std::size_t{ MAX_DECODED_FRAME_HEIGHT } + 2 * 160 + 8) * 3 / 2;
+
+	struct Buffer {
+		void *data       = nullptr;
+		std::size_t size = 0;
+		bool inUse       = false;
+	};
+
+	/// As many as libvpx's own pool has; the decoder holds at most 15 at once. A fixed array, because
+	/// libvpx keeps pointers into it.
+	std::array< Buffer, 16 > buffers;
+
+	VpxFrameBufferPool()                                      = default;
+	VpxFrameBufferPool(const VpxFrameBufferPool &)            = delete;
+	VpxFrameBufferPool &operator=(const VpxFrameBufferPool &) = delete;
+
+	~VpxFrameBufferPool() {
+		for (Buffer &buffer : buffers) {
+			std::free(buffer.data);
+		}
+	}
+
+	static int get(void *priv, std::size_t minSize, vpx_codec_frame_buffer_t *fb) {
+		if (minSize > MAX_BYTES) {
+			return -1;
+		}
+
+		for (Buffer &buffer : static_cast< VpxFrameBufferPool * >(priv)->buffers) {
+			if (buffer.inUse) {
+				continue;
+			}
+
+			if (buffer.size < minSize) {
+				std::free(buffer.data);
+				buffer.data = std::calloc(1, minSize);
+				buffer.size = buffer.data ? minSize : 0;
+
+				if (!buffer.data) {
+					return -1;
+				}
+			}
+
+			buffer.inUse = true;
+			fb->data     = static_cast< std::uint8_t * >(buffer.data);
+			fb->size     = buffer.size;
+			fb->priv     = &buffer;
+
+			return 0;
+		}
+
+		return -1;
+	}
+
+	static int release(void *, vpx_codec_frame_buffer_t *fb) {
+		if (auto *buffer = static_cast< Buffer * >(fb->priv)) {
+			buffer->inUse = false;
+		}
+		fb->priv = nullptr;
+
+		return 0;
+	}
+};
 
 namespace {
 
@@ -612,6 +693,23 @@ void VpxDecoder::open() {
 		return;
 	}
 
+	// VP9 decodes into a VpxFrameBufferPool. VP8 cannot take outside buffers and has no need to: only a
+	// keyframe sets its size, a packet is one frame, and the peek in decode() reads every one.
+	if (m_codec == VpxCodec::VP9) {
+		auto pool = std::make_unique< VpxFrameBufferPool >();
+
+		if (vpx_codec_set_frame_buffer_functions(context, &VpxFrameBufferPool::get, &VpxFrameBufferPool::release,
+												 pool.get())
+			!= VPX_CODEC_OK) {
+			vpx_codec_destroy(context);
+			delete context;
+
+			return;
+		}
+
+		m_frameBuffers = std::move(pool);
+	}
+
 	m_context = context;
 }
 
@@ -621,6 +719,9 @@ void VpxDecoder::close() {
 		delete m_context;
 		m_context = nullptr;
 	}
+
+	// After the context, which hands its buffers back as it is destroyed.
+	m_frameBuffers.reset();
 }
 
 QImage VpxDecoder::decode(const std::vector< Mumble::Protocol::byte > &payload) {
@@ -636,8 +737,9 @@ bool VpxDecoder::decode(const std::vector< Mumble::Protocol::byte > &payload, QI
 	// The size a frame declares is network input, and libvpx allocates its frame buffers for it while
 	// decoding - so the check on the decoded image below comes after the memory has been taken. Where
 	// the header says what the size is, it is read first and an oversized frame is never decoded.
-	// That is every frame that can set a size in VP8, and the key and intra-only frames of VP9; for
-	// the rest the peek reports no size and the check below is what is left.
+	// That is every frame that can set a size in VP8, and the first frame of a VP9 packet when it is a
+	// key or intra-only frame. For the rest the peek reports no size, and what is left is
+	// VpxFrameBufferPool and the checks after decoding.
 	vpx_codec_stream_info_t info = {};
 
 	if (vpx_codec_peek_stream_info(decoderInterface(m_codec), payload.data(),
@@ -647,8 +749,29 @@ bool VpxDecoder::decode(const std::vector< Mumble::Protocol::byte > &payload, QI
 		return false;
 	}
 
-	if (vpx_codec_decode(m_context, payload.data(), static_cast< unsigned int >(payload.size()), nullptr, 0)
-		!= VPX_CODEC_OK) {
+	const bool decoded =
+		vpx_codec_decode(m_context, payload.data(), static_cast< unsigned int >(payload.size()), nullptr, 0)
+		== VPX_CODEC_OK;
+
+	// libvpx sets itself up for each frame's size as it reads the header and keeps that for the frames
+	// after, whether or not this one then decodes or shows a picture: a hidden frame shows none, and one
+	// packet can carry several frames. VpxFrameBufferPool caps the frame buffers, but not the rest of what
+	// libvpx sizes per frame, so the size it now holds is asked after every call, and a context that has
+	// taken on a size this client would never show is thrown away. What follows fails until a keyframe.
+	if (m_codec == VpxCodec::VP9) {
+		int held[2] = { 0, 0 };
+
+		if (vpx_codec_control(m_context, VP9D_GET_FRAME_SIZE, held) == VPX_CODEC_OK
+			&& (static_cast< unsigned int >(held[0]) > MAX_DECODED_FRAME_WIDTH
+				|| static_cast< unsigned int >(held[1]) > MAX_DECODED_FRAME_HEIGHT)) {
+			close();
+			open();
+
+			return false;
+		}
+	}
+
+	if (!decoded) {
 		return false;
 	}
 
@@ -663,10 +786,9 @@ bool VpxDecoder::decode(const std::vector< Mumble::Protocol::byte > &payload, QI
 	// before the colour conversion, which is what would do the allocating.
 	if (img->d_w == 0 || img->d_h == 0 || img->d_w > MAX_DECODED_FRAME_WIDTH
 		|| img->d_h > MAX_DECODED_FRAME_HEIGHT) {
-		// A VP9 inter-frame can change the size without the peek above seeing it. By now libvpx holds
-		// frame buffers of that size and would keep them for as long as the stream lasts, so the
-		// context goes with the frame. What follows fails to decode until a keyframe, which is what a
-		// run of failures asks for.
+		// A size the peek above did not see. A VP9 context that took one is already gone (see above); a
+		// VP8 one would keep its buffers for as long as the stream lasts, so it goes with the frame too.
+		// What follows fails to decode until a keyframe, which is what a run of failures asks for.
 		if (img->d_w > MAX_DECODED_FRAME_WIDTH || img->d_h > MAX_DECODED_FRAME_HEIGHT) {
 			close();
 			open();

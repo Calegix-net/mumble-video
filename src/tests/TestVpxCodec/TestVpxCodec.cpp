@@ -22,6 +22,11 @@
 #include <cstdint>
 #include <vector>
 
+#ifdef Q_OS_LINUX
+#	include <fstream>
+#	include <unistd.h>
+#endif
+
 namespace {
 
 /// A scene with enough detail to be worth compressing.
@@ -129,6 +134,40 @@ double meanDifference(const QImage &a, const QImage &b) {
 	return total / (a.width() * a.height() * 3.0);
 }
 
+/// Bits written most significant first, the order VP9's uncompressed frame header is read in.
+class BitWriter {
+public:
+	void put(std::uint32_t value, int bits) {
+		for (int i = bits - 1; i >= 0; --i) {
+			if (m_used % 8 == 0) {
+				m_bytes.push_back(0);
+			}
+			if ((value >> i) & 1u) {
+				m_bytes.back() = static_cast< Mumble::Protocol::byte >(m_bytes.back() | (0x80u >> (m_used % 8)));
+			}
+			++m_used;
+		}
+	}
+
+	const std::vector< Mumble::Protocol::byte > &bytes() const { return m_bytes; }
+
+private:
+	std::vector< Mumble::Protocol::byte > m_bytes;
+	std::size_t m_used = 0;
+};
+
+/// This process's virtual memory in bytes, or 0 where it cannot be read.
+std::size_t virtualMemory() {
+#ifdef Q_OS_LINUX
+	std::ifstream statm("/proc/self/statm");
+	std::size_t pages = 0;
+	statm >> pages;
+	return pages * static_cast< std::size_t >(sysconf(_SC_PAGESIZE));
+#else
+	return 0;
+#endif
+}
+
 } // namespace
 
 class TestVpxCodec : public QObject {
@@ -148,6 +187,7 @@ private slots:
 	void aScrollingScreenDecodesFrameByFrame();
 	void aStillScreenStaysWithinItsBudget();
 	void aScreenKeyframeFitsOneUnitAt1440p();
+	void anOversizedVp9FrameLeavesNothingBehind();
 
 	void blackStaysBlackAndWhiteStaysWhite();
 	void aFlatColourSurvivesTheRoundTrip();
@@ -550,6 +590,78 @@ void TestVpxCodec::garbageIsRejected() {
 	QVERIFY(decoder.decode({}).isNull());
 	QVERIFY(decoder.decode(std::vector< Mumble::Protocol::byte >(64, 0xFF)).isNull());
 	QVERIFY(decoder.decode(std::vector< Mumble::Protocol::byte >(3, 0x00)).isNull());
+}
+
+void TestVpxCodec::anOversizedVp9FrameLeavesNothingBehind() {
+	// A VP9 frame can set its own size without being a keyframe: an intra-only frame, which is not shown,
+	// declares one outright. Sent second in a superframe, behind a one-byte frame that shows the last
+	// picture again, it is never seen by the size check before decoding, which reads only the first
+	// frame's header. libvpx allocates for the size as soon as it has read it; the frame then fails to
+	// decode, so no picture comes out for the check after decoding either. The decoder used to keep those
+	// buffers, about 650 MB for the 16384 by 16384 declared here, for as long as the stream lasted.
+	if (virtualMemory() == 0) {
+		QSKIP("needs /proc/self/statm to measure the decoder's memory");
+	}
+
+	VpxEncoder encoder(VpxContent::Screen);
+	encoder.setBitrate(1000);
+	const std::vector< EncodedVideoUnit > key = encoder.encode(renderScreen(320, 240, 0), 1, 0, 0, true);
+	QCOMPARE(key.size(), static_cast< std::size_t >(1));
+
+	VpxDecoder decoder(VpxCodec::VP9);
+	QVERIFY(!decoder.decode(key[0].payload).isNull());
+
+	// First frame: show the picture in slot 0 again (show_existing_frame), which the keyframe filled.
+	BitWriter reshow;
+	reshow.put(2, 2); // frame_marker
+	reshow.put(0, 2); // profile 0
+	reshow.put(1, 1); // show_existing_frame
+	reshow.put(0, 3); // frame_to_show_map_idx
+
+	// Second frame: intra-only at 16384 by 16384, then zeros, which libvpx turns away as an empty header -
+	// after it has read the size.
+	BitWriter intra;
+	intra.put(2, 2);         // frame_marker
+	intra.put(0, 2);         // profile 0
+	intra.put(0, 1);         // show_existing_frame
+	intra.put(1, 1);         // frame_type: not a keyframe
+	intra.put(0, 1);         // show_frame
+	intra.put(0, 1);         // error_resilient_mode
+	intra.put(1, 1);         // intra_only
+	intra.put(0, 2);         // reset_frame_context
+	intra.put(0x498342, 24); // frame_sync_code
+	intra.put(0, 8);         // refresh_frame_flags
+	intra.put(16383, 16);    // frame_width_minus_1
+	intra.put(16383, 16);    // frame_height_minus_1
+	for (int i = 0; i < 4; ++i) {
+		intra.put(0, 32);
+	}
+
+	std::vector< Mumble::Protocol::byte > superframe = reshow.bytes();
+	superframe.insert(superframe.end(), intra.bytes().begin(), intra.bytes().end());
+
+	// The superframe index: two frames, each size in four bytes, the marker byte at both ends.
+	const auto marker = static_cast< Mumble::Protocol::byte >(0xC0 | (3 << 3) | (2 - 1));
+	superframe.push_back(marker);
+	for (const std::size_t size : { reshow.bytes().size(), intra.bytes().size() }) {
+		for (int i = 0; i < 4; ++i) {
+			superframe.push_back(static_cast< Mumble::Protocol::byte >(size >> (8 * i)));
+		}
+	}
+	superframe.push_back(marker);
+
+	const std::size_t before = virtualMemory();
+	for (int i = 0; i < 3; ++i) {
+		QVERIFY(decoder.decode(superframe).isNull());
+	}
+	const std::size_t after = virtualMemory();
+	const std::size_t kept  = after > before ? after - before : 0;
+	QVERIFY2(kept < 200u * 1024u * 1024u, qPrintable(QStringLiteral("the decoder kept %1 MB").arg(kept >> 20)));
+
+	// And the stream recovers at the next keyframe.
+	const std::vector< EncodedVideoUnit > next = encoder.encode(renderScreen(320, 240, 4), 1, 1, 0, true);
+	QCOMPARE(next.size(), static_cast< std::size_t >(1));
+	QVERIFY(!decoder.decode(next[0].payload).isNull());
 }
 
 QTEST_MAIN(TestVpxCodec)
