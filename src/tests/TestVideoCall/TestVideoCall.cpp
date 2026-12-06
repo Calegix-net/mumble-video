@@ -45,6 +45,12 @@ namespace {
 
 constexpr Version::full_t CLIENT_PROTOCOL = Version::fromComponents(1, 5, 0);
 
+/// Set on the test server before it starts, so that a test can log in as SuperUser and change ACLs.
+constexpr const char *SUPERUSER_PASSWORD = "video-call-test";
+
+/// ChanACL::ShareVideo (ACL.h), as it goes on the wire in an ACL message.
+constexpr std::uint32_t ACL_SHARE_VIDEO = 0x1000;
+
 /// A minimal but genuine Mumble client: real TLS, real message framing, real crypto.
 struct TestClient {
 	QSslSocket tcp;
@@ -128,7 +134,7 @@ struct TestClient {
 		return false;
 	}
 
-	bool connectAndAuthenticate(const char *username, quint16 serverPort) {
+	bool connectAndAuthenticate(const char *username, quint16 serverPort, const char *password = nullptr) {
 		port = serverPort;
 
 		tcp.setPeerVerifyMode(QSslSocket::VerifyNone);
@@ -151,6 +157,9 @@ struct TestClient {
 
 		MumbleProto::Authenticate authenticate;
 		authenticate.set_username(username);
+		if (password) {
+			authenticate.set_password(password);
+		}
 		authenticate.set_opus(true);
 		if (advertiseVideo) {
 			authenticate.add_features(MumbleProto::FEATURE_VIDEO);
@@ -160,6 +169,69 @@ struct TestClient {
 		QByteArray body;
 
 		return waitFor(TCPMessageType::ServerSync, body);
+	}
+
+	/// Creates a permanent channel under Root, which takes a user allowed to, and returns its ID: 0 if it was
+	/// not created.
+	unsigned int createChannel(const std::string &name) {
+		MumbleProto::ChannelState create;
+		create.set_parent(0);
+		create.set_name(name);
+		sendTcp(create, TCPMessageType::ChannelState);
+
+		QByteArray body;
+		while (waitFor(TCPMessageType::ChannelState, body, 5000)) {
+			MumbleProto::ChannelState state;
+			if (state.ParseFromArray(body.constData(), static_cast< int >(body.size())) && state.name() == name
+				&& state.has_channel_id()) {
+				return state.channel_id();
+			}
+		}
+
+		return 0;
+	}
+
+	/// Moves this client into a channel, and waits until the server says it has.
+	bool moveTo(unsigned int channelID) {
+		MumbleProto::UserState move;
+		move.set_session(session);
+		move.set_channel_id(channelID);
+		sendTcp(move, TCPMessageType::UserState);
+
+		QByteArray body;
+		while (waitFor(TCPMessageType::UserState, body, 5000)) {
+			MumbleProto::UserState state;
+			if (state.ParseFromArray(body.constData(), static_cast< int >(body.size())) && state.session() == session
+				&& state.has_channel_id() && state.channel_id() == channelID) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/// Applies to @p live, the streams of @p sender this client was last told are running, every announcement
+	/// and end of one that arrives within @p milliseconds.
+	std::set< unsigned int > liveStreamsOf(unsigned int sender, std::set< unsigned int > live, int milliseconds) {
+		QElapsedTimer timer;
+		timer.start();
+
+		QByteArray body;
+		while (timer.elapsed() < milliseconds
+			   && waitFor(TCPMessageType::VideoState, body, milliseconds - static_cast< int >(timer.elapsed()), 100)) {
+			MumbleProto::VideoState state;
+			if (!state.ParseFromArray(body.constData(), static_cast< int >(body.size())) || state.session() != sender) {
+				continue;
+			}
+
+			if (state.active()) {
+				live.insert(state.stream_id());
+			} else {
+				live.erase(state.stream_id());
+			}
+		}
+
+		return live;
 	}
 
 	/// Sends a retransmission request on the video channel, as a viewer does.
@@ -418,6 +490,7 @@ private slots:
 	void aVoicePacketTooBigToRelayCarriesNobodyElsesVoice();
 	void aSharerWhoDisconnectsMidStreamIsForgotten();
 	void aRetransmissionRequestNamesEachFragmentOnce();
+	void aSharerWhoMayNoLongerShareIsForgotten();
 
 private:
 	QTemporaryDir m_dir;
@@ -484,8 +557,19 @@ bool TestVideoCall::startServer() {
 	out << "registerurl=\n";
 	file.close();
 
+	// The default server and its SuperUser account come into being here, with a password a test can log in with.
+	// In the foreground, as the server itself below: on its own the program detaches, so this returned before
+	// the password was set, and terminate() in cleanupTestCase() reached a parent long gone, leaving the real
+	// server running after every run.
+	if (QProcess::execute(QStringLiteral(MUMBLE_SERVER_BINARY),
+						  { QStringLiteral("--foreground"), QStringLiteral("-i"), ini, QStringLiteral("--set-su-pw"),
+							QString::fromLatin1(SUPERUSER_PASSWORD) })
+		!= 0) {
+		return false;
+	}
+
 	m_server.setProgram(QStringLiteral(MUMBLE_SERVER_BINARY));
-	m_server.setArguments({ QStringLiteral("-i"), ini });
+	m_server.setArguments({ QStringLiteral("--foreground"), QStringLiteral("-i"), ini });
 	m_server.setWorkingDirectory(m_dir.path());
 	m_server.start();
 
@@ -1454,6 +1538,88 @@ void TestVideoCall::aRetransmissionRequestNamesEachFragmentOnce() {
 							.arg(forwarded[0].units(0).frame_number())
 							.arg(forwarded[0].units(0).unit_id())
 							.arg(got)));
+}
+
+void TestVideoCall::aSharerWhoMayNoLongerShareIsForgotten() {
+	// When a sharer loses the right to share - here by moving into a channel that denies it - the server's
+	// router ends their streams. The server's own record of them, which it replays to everyone who connects or
+	// changes channel, stayed behind: leftovers announced as live, and not counted by the router's limit of
+	// streams per sender, so each round made room for that many new ones beside them.
+	TestClient admin;
+	QVERIFY2(admin.connectAndAuthenticate("SuperUser", m_port, SUPERUSER_PASSWORD), "SuperUser could not log in");
+
+	const unsigned int noVideo = admin.createChannel("no-video");
+	QVERIFY2(noVideo != 0, "the channel was not created");
+
+	// Nobody may share video in it.
+	MumbleProto::ACL acl;
+	acl.set_channel_id(noVideo);
+	acl.set_inherit_acls(true);
+	MumbleProto::ACL_ChanACL *deny = acl.add_acls();
+	deny->set_apply_here(true);
+	deny->set_apply_subs(true);
+	deny->set_inherited(false);
+	deny->set_group("all");
+	deny->set_deny(ACL_SHARE_VIDEO);
+	admin.sendTcp(acl, TCPMessageType::ACL);
+
+	// The server takes one connection's messages in order, so the answer to this means the change is made.
+	MumbleProto::ACL query;
+	query.set_channel_id(noVideo);
+	query.set_query(true);
+	admin.sendTcp(query, TCPMessageType::ACL);
+
+	QByteArray body;
+	QVERIFY2(admin.waitFor(TCPMessageType::ACL, body), "the ACL was not set");
+
+	TestClient alice;
+	TestClient bob;
+	TestClient dave;
+
+	QVERIFY(alice.connectAndAuthenticate("alice-loses-share", m_port));
+	QVERIFY(dave.connectAndAuthenticate("dave-in-root", m_port));
+	QVERIFY(bob.connectAndAuthenticate("bob-in-no-video", m_port));
+	QVERIFY(bob.moveTo(noVideo));
+
+	const auto announce = [&](unsigned int streamID) {
+		MumbleProto::VideoState state;
+		state.set_stream_id(streamID);
+		state.set_active(true);
+		state.set_codec(MumbleProto::VideoState_Codec_VP8);
+		state.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+		alice.sendTcp(state, TCPMessageType::VideoState);
+	};
+
+	announce(1);
+	announce(2);
+
+	std::set< unsigned int > daveSees = dave.liveStreamsOf(alice.session, {}, 1500);
+	QVERIFY2(daveSees == (std::set< unsigned int >{ 1, 2 }), "alice's streams did not reach dave");
+
+	// Into the channel where she may not share: her streams end for dave, who watched them in Root, and the
+	// people she joins there are not offered them.
+	QVERIFY(alice.moveTo(noVideo));
+
+	daveSees = dave.liveStreamsOf(alice.session, daveSees, 1500);
+	QVERIFY2(daveSees.empty(), "dave was not told alice's streams ended");
+
+	const std::set< unsigned int > bobSees = bob.liveStreamsOf(alice.session, {}, 1500);
+	QVERIFY2(bobSees.empty(), "streams alice may not share were announced where she cannot share them");
+
+	// Back where she may share, she starts two new streams. The old ones stay gone.
+	QVERIFY(alice.moveTo(0));
+	announce(3);
+	announce(4);
+
+	daveSees = dave.liveStreamsOf(alice.session, daveSees, 1500);
+	QVERIFY2(daveSees == (std::set< unsigned int >{ 3, 4 }), "streams that ended came back with alice");
+
+	// And someone who connects now hears of those two and nothing else.
+	TestClient erin;
+	QVERIFY(erin.connectAndAuthenticate("erin-later", m_port));
+
+	const std::set< unsigned int > erinSees = erin.liveStreamsOf(alice.session, {}, 1500);
+	QVERIFY2(erinSees == (std::set< unsigned int >{ 3, 4 }), "a newcomer was told of streams that had ended");
 }
 
 QTEST_MAIN(TestVideoCall)

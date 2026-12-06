@@ -298,6 +298,10 @@ public:
 	/// A subscriber asking for lost fragments of a stream again (MumbleUDP.VideoNack): checked, stamped
 	/// with the requester, and forwarded to the stream's sender. UDP thread only.
 	void relayVideoNack(ServerUser *requester, const std::vector< Mumble::Protocol::byte > &plaintext);
+	/// Drops what the server keeps about a stream that has ended (its announcement and bandwidth meter) and
+	/// tells everyone who could see it. The caller holds qrwlVoiceThread for writing and has ended the stream
+	/// in m_videoRouter.
+	void forgetVideoStream(unsigned int senderSession, unsigned int streamID);
 	MumbleUDP::VideoNack m_relayedNack;
 	struct NackBudget {
 		quint64 windowStartMsec = 0;

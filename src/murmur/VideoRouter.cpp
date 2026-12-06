@@ -173,13 +173,17 @@ std::vector< std::uint32_t > VideoRouter::subscribersOf(std::uint32_t sender, st
 	return recipients;
 }
 
-std::vector< VideoRouter::DroppedSubscription > VideoRouter::revalidate() {
+std::vector< VideoRouter::DroppedSubscription > VideoRouter::revalidate(std::vector< StreamKey > *endedStreams) {
 	std::vector< DroppedSubscription > dropped;
 
 	for (auto streamIt = m_streams.begin(); streamIt != m_streams.end();) {
 		const StreamKey key = streamIt->first;
 
 		if (!m_maySend(key.sender)) {
+			if (endedStreams) {
+				endedStreams->push_back(key);
+			}
+
 			for (std::uint32_t subscriber : streamIt->second) {
 				dropped.push_back(DroppedSubscription{ subscriber, key.sender, key.streamID });
 

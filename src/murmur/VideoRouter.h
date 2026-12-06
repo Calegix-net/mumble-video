@@ -114,6 +114,13 @@ public:
 	 */
 	std::vector< std::uint32_t > subscribersOf(std::uint32_t sender, std::uint32_t streamID) const;
 
+	struct StreamKey {
+		std::uint32_t sender;
+		std::uint32_t streamID;
+
+		bool operator<(const StreamKey &other) const;
+	};
+
 	/**
 	 * Drops subscriptions that are no longer permitted, and streams whose sender may no longer share.
 	 *
@@ -121,6 +128,9 @@ public:
 	 * does not accumulate after an ACL change, and so that a client can be told its subscription ended
 	 * rather than silently receiving nothing.
 	 *
+	 * @param endedStreams If given, receives every stream ended because its sender may no longer share. The
+	 *   caller keeps state of its own about a stream (the server: its announcement and bandwidth meter), and
+	 *   must drop that too, or it outlives the stream here.
 	 * @returns The (subscriber, sender, stream) triples that were dropped, so the caller can notify.
 	 */
 	struct DroppedSubscription {
@@ -128,7 +138,7 @@ public:
 		std::uint32_t sender;
 		std::uint32_t streamID;
 	};
-	std::vector< DroppedSubscription > revalidate();
+	std::vector< DroppedSubscription > revalidate(std::vector< StreamKey > *endedStreams = nullptr);
 
 	/// Forgets everything about a user, both as a sender and as a subscriber.
 	void removeUser(std::uint32_t session);
@@ -136,13 +146,6 @@ public:
 	bool hasStream(std::uint32_t sender, std::uint32_t streamID) const;
 	std::size_t streamCount() const;
 	std::size_t subscriptionCount() const;
-
-	struct StreamKey {
-		std::uint32_t sender;
-		std::uint32_t streamID;
-
-		bool operator<(const StreamKey &other) const;
-	};
 
 	/**
 	 * Marks a stream as alive right now, for staleStreams() below to judge future silence against. Meant

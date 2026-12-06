@@ -1956,6 +1956,23 @@ void Server::syncVideoVisibility(ServerUser *user, const VideoVisibility &before
 		}
 	}
 
+	// The mover's own streams that ended during the move: moving somewhere they may not share ends them
+	// (revalidateVideoSubscriptions), which tells whoever can see the mover now. Whoever could see the streams
+	// before is told here, or they keep showing a stream that is gone.
+	for (const auto &entry : before.viewers) {
+		if (after.viewers.find(entry.first) != after.viewers.end()) {
+			continue;
+		}
+
+		for (const unsigned int session : entry.second) {
+			ServerUser *viewer = qhUsers.value(session);
+
+			if (viewer && !mayReceiveVideo(session, user->uiSession)) {
+				sendMessage(viewer, endOfStream(entry.first));
+			}
+		}
+	}
+
 	// The mover's own streams, seen from everyone else's side.
 	for (const auto &entry : after.viewers) {
 		const auto announcement = m_videoAnnouncements.find(entry.first);
@@ -2834,7 +2851,9 @@ void Server::sendActiveVideoStreams(ServerUser *user) {
 
 void Server::revalidateVideoSubscriptions() {
 	QWriteLocker videoLock(&qrwlVoiceThread);
-	for (const VideoRouter::DroppedSubscription &dropped : m_videoRouter.revalidate()) {
+
+	std::vector< VideoRouter::StreamKey > ended;
+	for (const VideoRouter::DroppedSubscription &dropped : m_videoRouter.revalidate(&ended)) {
 		ServerUser *subscriber = qhUsers.value(dropped.subscriber);
 
 		if (!subscriber || subscriber->sState != ServerUser::Authenticated) {
@@ -2847,6 +2866,41 @@ void Server::revalidateVideoSubscriptions() {
 		mpvs.set_subscribe(false);
 
 		sendMessage(subscriber, mpvs);
+	}
+
+	// A stream the router ended because its sender may no longer share is over for everyone, as if the
+	// sender had ended it. Its announcement used to stay behind: replayed to everyone who connected or
+	// changed channel later, and left out of MAX_STREAMS_PER_SENDER, which counts the router's streams, so
+	// each loss of the right to share made room for that many more announcements beside the old ones.
+	for (const VideoRouter::StreamKey &key : ended) {
+		forgetVideoStream(key.sender, key.streamID);
+	}
+}
+
+void Server::forgetVideoStream(unsigned int senderSession, unsigned int streamID) {
+	m_videoAnnouncements.erase(std::make_pair(senderSession, streamID));
+
+	// Drop the stream's bandwidth meter with it, as msgVideoState's own active=false handling does.
+	if (ServerUser *sender = qhUsers.value(senderSession)) {
+		sender->m_videoStreamBandwidth.erase(streamID);
+	}
+
+	// Ends the stream for everyone who could see it, exactly as msgVideoState's own active=false handling
+	// would - not only current subscribers, matching the class comment on VideoRouter about re-checking
+	// permission on every delivery rather than trusting a subscription that was correct a minute ago.
+	MumbleProto::VideoState end;
+	end.set_session(senderSession);
+	end.set_stream_id(streamID);
+	end.set_active(false);
+
+	for (ServerUser *user : qhUsers) {
+		if (user->uiSession == senderSession || user->sState != ServerUser::Authenticated) {
+			continue;
+		}
+
+		if (mayReceiveVideo(user->uiSession, senderSession)) {
+			sendMessage(user, end);
+		}
 	}
 }
 
@@ -2872,31 +2926,7 @@ void Server::endStaleVideoStreams() {
 				.arg(key.streamID));
 
 		m_videoRouter.announceStream(key.sender, key.streamID, false);
-		m_videoAnnouncements.erase(std::make_pair(key.sender, key.streamID));
-
-		// Drop the stream's bandwidth meter with it, as msgVideoState's own active=false handling does.
-		if (ServerUser *staleSender = qhUsers.value(key.sender)) {
-			staleSender->m_videoStreamBandwidth.erase(key.streamID);
-		}
-
-		// Ends the stream for everyone who could see it, exactly as msgVideoState's own active=false
-		// handling would - not only current subscribers, matching the class comment on VideoRouter about
-		// re-checking permission on every delivery rather than trusting a subscription that was correct a
-		// minute ago.
-		MumbleProto::VideoState end;
-		end.set_session(key.sender);
-		end.set_stream_id(key.streamID);
-		end.set_active(false);
-
-		for (ServerUser *user : qhUsers) {
-			if (user->uiSession == key.sender || user->sState != ServerUser::Authenticated) {
-				continue;
-			}
-
-			if (mayReceiveVideo(user->uiSession, key.sender)) {
-				sendMessage(user, end);
-			}
-		}
+		forgetVideoStream(key.sender, key.streamID);
 	}
 }
 

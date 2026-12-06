@@ -40,6 +40,7 @@ private slots:
 	void deliveryRechecksPermissionEveryTime();
 	void revokingTheSendersRightStopsTheStream();
 	void revalidateReportsWhatItDropped();
+	void revalidateReportsTheStreamsItEnded();
 	void endingAStreamDropsItsSubscribers();
 	void removingAUserCleansUpBothRoles();
 	void streamsPerSenderAreCapped();
@@ -180,6 +181,47 @@ void TestVideoRouter::revalidateReportsWhatItDropped() {
 
 	// A second pass has nothing left to do.
 	QVERIFY(router.revalidate().empty());
+}
+
+void TestVideoRouter::revalidateReportsTheStreamsItEnded() {
+	FakePermissions perms;
+	perms.mayShare.insert(1);
+	perms.mayShare.insert(4);
+	perms.mayWatch.insert({ 2, 1 });
+
+	ROUTER(perms);
+	QVERIFY(router.announceStream(1, 0, true));
+	QVERIFY(router.announceStream(1, 7, true));
+	QVERIFY(router.announceStream(4, 0, true));
+	QVERIFY(router.subscribe(2, 1, 0, true));
+
+	perms.mayShare.erase(1);
+
+	std::vector< VideoRouter::StreamKey > ended;
+	const std::vector< VideoRouter::DroppedSubscription > dropped = router.revalidate(&ended);
+
+	// Both of sender 1's streams, watched or not, so that the server can forget its own record of them too;
+	// sender 4 keeps its stream.
+	QCOMPARE(ended.size(), static_cast< std::size_t >(2));
+	QCOMPARE(ended[0].sender, 1u);
+	QCOMPARE(ended[0].streamID, 0u);
+	QCOMPARE(ended[1].sender, 1u);
+	QCOMPARE(ended[1].streamID, 7u);
+	QCOMPARE(dropped.size(), static_cast< std::size_t >(1));
+	QVERIFY(!router.hasStream(1, 0));
+	QVERIFY(!router.hasStream(1, 7));
+	QVERIFY(router.hasStream(4, 0));
+
+	// The sender's limit counts from nothing again once the right is back. That is why the server has to
+	// forget the ended streams as well: otherwise their announcements stay beside a full set of new ones.
+	perms.mayShare.insert(1);
+	for (std::uint32_t id = 100; id < 100 + VideoRouter::MAX_STREAMS_PER_SENDER; ++id) {
+		QVERIFY(router.announceStream(1, id, true));
+	}
+
+	ended.clear();
+	QVERIFY(router.revalidate(&ended).empty());
+	QVERIFY(ended.empty());
 }
 
 void TestVideoRouter::endingAStreamDropsItsSubscribers() {
