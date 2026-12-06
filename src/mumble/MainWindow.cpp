@@ -758,7 +758,7 @@ void MainWindow::setupVideoGrid() {
 		Global::get().l->log(Log::Warning,
 							 who.isEmpty()
 								 ? tr("A shared stream from session %1 went silent and was dropped.").arg(senderSession)
-								 : tr("%1's shared stream went silent and was dropped.").arg(who));
+								 : tr("%1's shared stream went silent and was dropped.").arg(who.toHtmlEscaped()));
 
 		if (!Global::get().sh) {
 			return;
@@ -1313,7 +1313,8 @@ void MainWindow::toggleCameraShare(bool share) {
 
 	m_cameraShareSettings = CameraShareSettings::from(settings);
 
-	Global::get().l->log(Log::Information, tr("Sharing camera: %1").arg(m_videoBroadcaster->describe()));
+	Global::get().l->log(Log::Information,
+						 tr("Sharing camera: %1").arg(m_videoBroadcaster->describe().toHtmlEscaped()));
 }
 
 MainWindow::CameraShareSettings MainWindow::CameraShareSettings::from(const Settings &settings) {
@@ -1460,7 +1461,7 @@ void MainWindow::toggleScreenShare(bool share) {
 		state.set_max_framerate(static_cast< unsigned int >(mockSettings.iScreenShareFramerate));
 		Global::get().sh->sendMessage(state);
 
-		Global::get().l->log(Log::Information, tr("Sharing screen: %1").arg(description));
+		Global::get().l->log(Log::Information, tr("Sharing screen: %1").arg(description.toHtmlEscaped()));
 
 		return;
 	}
@@ -1588,7 +1589,9 @@ void MainWindow::toggleScreenShare(bool share) {
 		m_videoGrid->setSelfScreenFrame(pending);
 	}
 
-	Global::get().l->log(Log::Information, tr("Sharing screen: %1").arg(m_screenVideoBroadcaster->describe()));
+	// A window's title, which is whatever the program - or the web page - showing it says; the log is rich text.
+	Global::get().l->log(Log::Information,
+						 tr("Sharing screen: %1").arg(m_screenVideoBroadcaster->describe().toHtmlEscaped()));
 
 	return;
 #	else
@@ -1669,16 +1672,38 @@ void MainWindow::toggleScreenShare(bool share) {
 			}
 		}
 
+		// A scaled monitor. Qt keeps such a screen's top-left corner where Windows puts it, in real pixels, but
+		// gives its size in device-independent pixels, where DXGI gives both in real ones; so the two agree on
+		// the corner and on the size once Qt's is scaled back up. Without this a scaled monitor that was not
+		// the primary one fell through to the primary: the selection was drawn on one monitor and the same
+		// rectangle cropped out of another.
 		if (!screen) {
-			// Only reachable when Qt's rectangle for a monitor differs from DXGI's, which happens when
-			// the display is scaled: Qt reports device-independent pixels there and DXGI reports real
-			// ones. Said out loud rather than guessed at, because guessing is what this replaced - and
-			// with several identical monitors there is nothing left to tell them apart by.
+			for (QScreen *candidate : QGuiApplication::screens()) {
+				if (!candidate || candidate->geometry().topLeft() != display.geometry.topLeft()) {
+					continue;
+				}
+
+				const qreal ratio = candidate->devicePixelRatio();
+				const int width   = qRound(candidate->geometry().width() * ratio);
+				const int height  = qRound(candidate->geometry().height() * ratio);
+
+				if (qAbs(width - display.geometry.width()) <= 1 && qAbs(height - display.geometry.height()) <= 1) {
+					screen = candidate;
+
+					break;
+				}
+			}
+		}
+
+		if (!screen) {
+			// Qt's rectangle for this monitor matches DXGI's neither as it is nor scaled. Said out loud rather
+			// than guessed at, because guessing is what this replaced - and with several identical monitors
+			// there is nothing left to tell them apart by.
 			screen = QGuiApplication::primaryScreen();
 
 			Global::get().l->log(Log::Warning,
 								 tr("Could not tell which monitor \"%1\" is - using the primary one.")
-									 .arg(display.friendlyName));
+									 .arg(display.friendlyName.toHtmlEscaped()));
 		}
 
 		// Asked for once the picker has closed, so the dialog is not sitting over the screen being drawn
@@ -1776,7 +1801,9 @@ void MainWindow::toggleScreenShare(bool share) {
 
 	Global::get().sh->sendMessage(videoState);
 
-	Global::get().l->log(Log::Information, tr("Sharing screen: %1").arg(m_screenVideoBroadcaster->describe()));
+	// A window's title, which is whatever the program - or the web page - showing it says; the log is rich text.
+	Global::get().l->log(Log::Information,
+						 tr("Sharing screen: %1").arg(m_screenVideoBroadcaster->describe().toHtmlEscaped()));
 #endif
 }
 
@@ -2041,11 +2068,22 @@ bool MainWindow::handleWatchReport(unsigned int viewerSession, const std::string
 		return true;
 	}
 
+	// Only from someone who could be watching: in this client's channel or one linked to it, as the server
+	// requires before it relays them any video. Reports travel as plugin data, which the server passes to
+	// whoever it is addressed to wherever they are, and stream ids are counted up from one, so anyone on the
+	// server could otherwise appear in the list of viewers and set off the viewer sounds.
+	const ClientUser *self   = ClientUser::get(Global::get().uiSession);
+	const ClientUser *viewer = ClientUser::get(viewerSession);
+	const bool couldWatch    = self && viewer && self->cChannel && viewer->cChannel
+							&& (viewer->cChannel == self->cChannel || self->cChannel->allLinks().contains(viewer->cChannel));
+
 	// Only about a stream this client is sending right now: a report that arrives after the share it was
 	// about has ended must not make it look watched once the next one starts.
-	const bool own = (m_videoBroadcaster && m_videoBroadcaster->isActive() && m_videoBroadcaster->streamID() == streamID)
-					 || (m_screenVideoBroadcaster && m_screenVideoBroadcaster->isActive()
-						 && m_screenVideoBroadcaster->streamID() == streamID);
+	const bool own = couldWatch
+					 && ((m_videoBroadcaster && m_videoBroadcaster->isActive()
+						  && m_videoBroadcaster->streamID() == streamID)
+						 || (m_screenVideoBroadcaster && m_screenVideoBroadcaster->isActive()
+							 && m_screenVideoBroadcaster->streamID() == streamID));
 
 	if (own && watching) {
 		m_ownStreamViewers[streamID][viewerSession] = std::clamp(volume, -1, 1000);

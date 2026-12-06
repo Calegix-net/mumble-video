@@ -97,6 +97,14 @@ public:
 	static constexpr int MAX_SURFACE_WIDTH  = 3840;
 	static constexpr int MAX_SURFACE_HEIGHT = 2160;
 
+	/// A tiled picture's canvas is enlarged to exactly what a tile needs at most this many times, and after that
+	/// by at least CANVAS_GROWTH_STEP pixels at a time. Each enlargement copies the whole canvas, so a sender
+	/// placing every tile a pixel further out than the last had the viewer copy a screen-sized picture thousands
+	/// of times over, frozen meanwhile. A sender of this software announces its picture's size, and the canvas
+	/// starts at that (see Surface::announcedSize).
+	static constexpr int MAX_EXACT_CANVAS_GROWTHS = 16;
+	static constexpr int CANVAS_GROWTH_STEP       = 256;
+
 	/// Upper bound on how many distinct tile positions one surface's watermark map (tileFrameNumbers)
 	/// may track. A conforming TiledImage sender repaints a tile-grid-aligned set of positions; at the
 	/// smallest tile size it will use (16px, see VideoEncoder) a full 3840x2160 surface is 240x135 =
@@ -290,8 +298,10 @@ public slots:
 	 *
 	 * @param sourceKind A MumbleProto::VideoState::SourceKind value, used only to label the tile.
 	 * @param codec A MumbleProto::VideoState::Codec value.
+	 * @param width, height The picture's size as the announcement gives it; 0 if it gives none.
 	 */
-	void setStreamCodec(unsigned int senderSession, unsigned int streamID, int sourceKind, int codec);
+	void setStreamCodec(unsigned int senderSession, unsigned int streamID, int sourceKind, int codec,
+						unsigned int width = 0, unsigned int height = 0);
 
 	/**
 	 * Marks one of a sender's streams as watched or not - exactly what clicking its tile's own eyeball
@@ -436,6 +446,12 @@ protected:
 
 	struct Surface {
 		QImage canvas;
+		/// The picture's size as the stream's announcement gave it, within MAX_SURFACE_WIDTH x MAX_SURFACE_HEIGHT;
+		/// empty if it gave none. A tiled picture's canvas starts this big, so filling it in tile by tile does
+		/// not enlarge it again and again (growToFit()).
+		QSize announcedSize;
+		/// How many times growToFit() has enlarged canvas since the stream began.
+		int canvasGrowths = 0;
 		std::deque< std::shared_ptr< PendingTile > > pendingTiles;
 		/// The newest not-yet-applied tile at each position ((x << 32) | y), so an older one can be marked
 		/// superseded. Entries are dropped once applied.
@@ -1258,8 +1274,14 @@ public:
 
 protected:
 	/// Grows a surface so the given rectangle fits, within the bounds above. Returns false if the
-	/// rectangle cannot be accommodated.
-	static bool growToFit(QImage &canvas, int x, int y, int width, int height);
+	/// rectangle cannot be accommodated. A canvas is made at least @p announced big (an empty size for none),
+	/// and after MAX_EXACT_CANVAS_GROWTHS enlargements, counted in @p growths, it grows in steps.
+	static bool growToFit(QImage &canvas, int x, int y, int width, int height, const QSize &announced, int &growths);
+
+	/// Tells the workers decoding a surface's queued tiles that nobody wants them, so those not started yet
+	/// are skipped. For when the queue is dropped: the tiles stay alive in the workers' hands, and used to be
+	/// decoded all the same.
+	static void cancelPendingTiles(const Surface &surface);
 
 	/// Turns one unit's payload into an image using the codec the stream announced. Returns a null
 	/// image if the codec is unknown, unsupported, or the payload did not decode.

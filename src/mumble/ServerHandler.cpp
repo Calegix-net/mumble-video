@@ -676,7 +676,7 @@ void ServerHandler::handleVideoDatagram(std::span< const Mumble::Protocol::byte 
 	}
 
 	for (const Mumble::Protocol::VideoUnit &unit : events.units) {
-		const qint64 size = static_cast< qint64 >(unit.payload.size());
+		const qint64 size = static_cast< qint64 >(unit.payload.size()) + QUEUED_VIDEO_UNIT_OVERHEAD;
 
 		if (m_queuedVideoBytes->load() + size > MAX_QUEUED_VIDEO_BYTES) {
 			// The GUI thread is not keeping up. To the viewer this unit was lost, and is recovered the

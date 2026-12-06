@@ -126,6 +126,10 @@ protected:
 	/// Beyond this, units are dropped as if lost on the way. Several seconds of the heaviest stream the
 	/// sender side will produce, so not something a GUI thread that is merely busy runs into.
 	static constexpr qint64 MAX_QUEUED_VIDEO_BYTES = 64 * 1024 * 1024;
+	/// What one queued unit costs beyond its payload - the event, the byte array, the clean-up call - counted
+	/// against MAX_QUEUED_VIDEO_BYTES too. Counted by payload alone, units with nothing in them were never
+	/// limited at all.
+	static constexpr qint64 QUEUED_VIDEO_UNIT_OVERHEAD = 512;
 
 	/// Decrypts and reassembles one inbound video datagram.
 	void handleVideoDatagram(std::span< const Mumble::Protocol::byte > datagram);

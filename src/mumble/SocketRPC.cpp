@@ -16,6 +16,73 @@
 #include <QtNetwork/QLocalServer>
 #include <QtXml/QDomDocument>
 
+#ifdef Q_OS_WIN
+#	include "win.h"
+
+namespace {
+
+/// The SID of the user a process runs as; empty if it cannot be read.
+QByteArray processUserSid(HANDLE process) {
+	HANDLE token = nullptr;
+
+	if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+		return QByteArray();
+	}
+
+	QByteArray sid;
+	DWORD size = 0;
+	GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+
+	if (size > 0) {
+		QByteArray buffer(static_cast< qsizetype >(size), Qt::Uninitialized);
+
+		if (GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
+			const auto *user = reinterpret_cast< const TOKEN_USER * >(buffer.constData());
+
+			if (IsValidSid(user->User.Sid)) {
+				sid = QByteArray(reinterpret_cast< const char * >(user->User.Sid),
+								 static_cast< qsizetype >(GetLengthSid(user->User.Sid)));
+			}
+		}
+	}
+
+	CloseHandle(token);
+
+	return sid;
+}
+
+/// Whether the process at the other end of a connection to the control pipe runs as the same user as this one.
+///
+/// The pipe's name is the same for every user on the machine, and Qt creates it without asking to be its first
+/// instance. Someone else logged in could create \\.\pipe\Mumble first, with a security descriptor letting
+/// anyone in, and this client's instances would then be further instances of their pipe, under their
+/// descriptor: they could connect and start this user's camera or screen share. So every connection is
+/// checked, and one from another user's process - or one whose user cannot be read - is dropped.
+bool clientIsThisUser(QLocalSocket *socket) {
+	const auto pipe = reinterpret_cast< HANDLE >(socket->socketDescriptor());
+	ULONG clientProcessId = 0;
+
+	if (!pipe || pipe == INVALID_HANDLE_VALUE || !GetNamedPipeClientProcessId(pipe, &clientProcessId)) {
+		return false;
+	}
+
+	const HANDLE client = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, clientProcessId);
+
+	if (!client) {
+		return false;
+	}
+
+	const QByteArray theirs = processUserSid(client);
+	CloseHandle(client);
+
+	const QByteArray ours = processUserSid(GetCurrentProcess());
+
+	return !ours.isEmpty() && theirs == ours;
+}
+
+} // namespace
+#endif
+
 SocketRPCClient::SocketRPCClient(QLocalSocket *s, QObject *p) : QObject(p), qlsSocket(s), qbBuffer(nullptr) {
 	qlsSocket->setParent(this);
 
@@ -293,6 +360,12 @@ SocketRPC::SocketRPC(const QString &basename, QObject *p) : QObject(p) {
 	}
 #endif
 
+#ifdef Q_OS_WIN
+	// Only this user may connect, when the pipe is this client's own. When someone else created it first, their
+	// descriptor applies instead, which is why newConnection() checks every client as well.
+	qlsServer->setSocketOptions(QLocalServer::UserAccessOption);
+#endif
+
 	if (!qlsServer->listen(pipepath)) {
 		qWarning() << "SocketRPC: Listen failed";
 		delete qlsServer;
@@ -307,6 +380,14 @@ void SocketRPC::newConnection() {
 		QLocalSocket *qls = qlsServer->nextPendingConnection();
 		if (!qls)
 			break;
+#ifdef Q_OS_WIN
+		if (!clientIsThisUser(qls)) {
+			qWarning("SocketRPC: refused a connection from a process of another user");
+			qls->abort();
+			qls->deleteLater();
+			continue;
+		}
+#endif
 		new SocketRPCClient(qls, this);
 	}
 }

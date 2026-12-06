@@ -23,6 +23,8 @@
 #include <QtWidgets/QTabWidget>
 #include <QtWidgets/QVBoxLayout>
 
+#include <QtGui/QTextDocument>
+
 #include <windows.h>
 
 namespace {
@@ -275,7 +277,7 @@ void ScreenSharePickerDialog::populateLists() {
 		auto *item = new QListWidgetItem(tileIcon(QImage(), tr("Loading...")), displayLabel(m_displays.at(i), i),
 										 m_displayList);
 		item->setData(IndexRole, i);
-		item->setToolTip(item->text());
+		item->setToolTip(Qt::convertFromPlainText(item->text()));
 
 		// The same displays again, as the thing to draw a box on. Listed rather than assumed, because
 		// which display the box is drawn on decides which output gets duplicated behind it.
@@ -288,7 +290,10 @@ void ScreenSharePickerDialog::populateLists() {
 	for (int i = 0; i < m_windows.size(); ++i) {
 		auto *item = new QListWidgetItem(tileIcon(QImage(), tr("Loading...")), m_windows.at(i).title, m_windowList);
 		item->setData(IndexRole, i);
-		item->setToolTip(m_windows.at(i).title);
+		// As plain text whatever it looks like. A window's title is whatever its program sets - a browser's is
+		// the web page's - and a tooltip that starts like a tag is drawn as rich text, so a page could have an
+		// image fetched from a network share when its window was hovered here.
+		item->setToolTip(Qt::convertFromPlainText(m_windows.at(i).title));
 	}
 
 	// Opens with a usable choice already made, so Share works without a click first.

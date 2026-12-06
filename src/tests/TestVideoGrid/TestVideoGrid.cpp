@@ -17,6 +17,7 @@
 #include <QObject>
 #include <QSignalSpy>
 #include <QtGui/QImage>
+#include <QtGui/QImageWriter>
 #include <QtGui/QPainter>
 #include <QtTest>
 
@@ -130,7 +131,10 @@ private slots:
 	void anAnnouncedButBlankStreamPaintsWithoutCrashing();
 	void aNewStreamStartsAsAnUnwatchedPreview();
 	void nonJpegDataIsRefused();
-	void aTileLargerThanAnySurfaceIsNotDecoded();
+	void aTileLargerThanTheEncoderMakesIsNotDecoded();
+	void aProgressiveJpegTileIsNotDecoded();
+	void anAnnouncedSizeIsTheCanvasFromTheFirstTile();
+	void aCanvasGrownAPixelAtATimeGrowsInSteps();
 	void itPaintsWithoutCrashing();
 	void rapidWatchToggleWhileFramesArriveDoesNotCrash();
 	void firstFrameShowingTheDockDoesNotReenterUnsafely();
@@ -170,6 +174,7 @@ namespace {
 class ControlledDecodeGrid : public VideoGrid {
 public:
 	using VideoGrid::decodeJpegTile;
+	using VideoGrid::growToFit;
 
 	std::shared_ptr< PendingTile > queueTile(const QColor &color) {
 		auto tile   = std::make_shared< PendingTile >();
@@ -202,6 +207,8 @@ void TestVideoGrid::unwatchDiscardsPendingTiles() {
 	announce(grid, SENDER, STREAM);
 	const auto old = grid.queueTile(Qt::red);
 	grid.setWatching(SENDER, STREAM, false);
+	// And its worker is told, so that one which has not started does not decode it for nothing.
+	QVERIFY(old->superseded.load());
 	grid.setWatching(SENDER, STREAM, true);
 	grid.finish(old);
 	QVERIFY(grid.surfaceFor(SENDER, STREAM).isNull());
@@ -1040,9 +1047,9 @@ void TestVideoGrid::tilesOutsideTheSurfaceBoundAreRefused() {
 	QCOMPARE(grid.senderCount(), 0);
 }
 
-// The size a JPEG declares is read from its header, and a tile no surface could hold is refused there.
-// It used to be decoded first and refused afterwards, by growToFit(), with the pixels already allocated.
-void TestVideoGrid::aTileLargerThanAnySurfaceIsNotDecoded() {
+// The size a JPEG declares is read from its header, and a tile bigger than the encoder ever makes is refused
+// there, before anything is decoded. It used to be anything up to a whole screen.
+void TestVideoGrid::aTileLargerThanTheEncoderMakesIsNotDecoded() {
 	const auto jpeg = [](int width, int height) {
 		QImage image(width, height, QImage::Format_RGB32);
 		image.fill(Qt::red);
@@ -1055,11 +1062,94 @@ void TestVideoGrid::aTileLargerThanAnySurfaceIsNotDecoded() {
 		return encoded;
 	};
 
-	const QImage widest = ControlledDecodeGrid::decodeJpegTile(jpeg(VideoGrid::MAX_SURFACE_WIDTH, 16));
-	QCOMPARE(widest.size(), QSize(VideoGrid::MAX_SURFACE_WIDTH, 16));
+	const QImage largest = ControlledDecodeGrid::decodeJpegTile(jpeg(TiledImageEncoder::MAX_TILE_SIZE, 16));
+	QCOMPARE(largest.size(), QSize(TiledImageEncoder::MAX_TILE_SIZE, 16));
 
-	QVERIFY(ControlledDecodeGrid::decodeJpegTile(jpeg(VideoGrid::MAX_SURFACE_WIDTH + 8, 16)).isNull());
-	QVERIFY(ControlledDecodeGrid::decodeJpegTile(jpeg(16, VideoGrid::MAX_SURFACE_HEIGHT + 8)).isNull());
+	QVERIFY(ControlledDecodeGrid::decodeJpegTile(jpeg(TiledImageEncoder::MAX_TILE_SIZE + 8, 16)).isNull());
+	QVERIFY(ControlledDecodeGrid::decodeJpegTile(jpeg(16, TiledImageEncoder::MAX_TILE_SIZE + 8)).isNull());
+	QVERIFY(ControlledDecodeGrid::decodeJpegTile(jpeg(VideoGrid::MAX_SURFACE_WIDTH, 16)).isNull());
+}
+
+// A progressive JPEG is decoded in a pass over the whole picture for each of its scans, and the encoder writes
+// only sequential ones.
+void TestVideoGrid::aProgressiveJpegTileIsNotDecoded() {
+	QImage image(64, 64, QImage::Format_RGB32);
+	image.fill(QColor(30, 200, 40));
+
+	const auto encode = [&image](bool progressive) {
+		QByteArray encoded;
+		QBuffer buffer(&encoded);
+		buffer.open(QIODevice::WriteOnly);
+
+		QImageWriter writer(&buffer, "jpeg");
+		writer.setQuality(80);
+		writer.setProgressiveScanWrite(progressive);
+		writer.write(image);
+
+		return encoded;
+	};
+
+	const QByteArray progressive = encode(true);
+
+	// SOF2, a progressive frame header. Without it this would prove nothing.
+	if (!progressive.contains(QByteArray("\xFF\xC2", 2))) {
+		QSKIP("this Qt's JPEG writer does not write progressive JPEG");
+	}
+
+	QVERIFY(!ControlledDecodeGrid::decodeJpegTile(encode(false)).isNull());
+	QVERIFY(ControlledDecodeGrid::decodeJpegTile(progressive).isNull());
+}
+
+// A sender of this software announces its picture's size, and the canvas is made that size at the first tile,
+// rather than enlarged - and copied - again for each row and column of tiles after it.
+void TestVideoGrid::anAnnouncedSizeIsTheCanvasFromTheFirstTile() {
+	VideoGrid grid;
+	grid.setStreamCodec(SENDER, STREAM, MumbleProto::VideoState_SourceKind_Display,
+						MumbleProto::VideoState_Codec_TiledImage, 640, 480);
+	grid.setWatching(SENDER, STREAM, true);
+
+	QImage tile(64, 64, QImage::Format_RGB32);
+	tile.fill(QColor(200, 30, 40));
+
+	QByteArray encoded;
+	QBuffer buffer(&encoded);
+	buffer.open(QIODevice::WriteOnly);
+	QVERIFY(tile.save(&buffer, "JPEG", 95));
+	buffer.close();
+
+	grid.onVideoUnitReceived(SENDER, STREAM, 0, true, 0, 0, encoded);
+	waitForAsyncDecode();
+	QCOMPARE(grid.surfaceFor(SENDER, STREAM).size(), QSize(640, 480));
+
+	// The far corner fits as it is.
+	grid.onVideoUnitReceived(SENDER, STREAM, 1, true, 576, 416, encoded);
+	waitForAsyncDecode();
+	QCOMPARE(grid.surfaceFor(SENDER, STREAM).size(), QSize(640, 480));
+	QVERIFY(qRed(grid.surfaceFor(SENDER, STREAM).pixel(600, 440)) > 150);
+}
+
+// Each tile a pixel further down than the last, with nothing announced: every one of them enlarged the canvas,
+// a copy of the whole of it each time, 2145 copies of a picture growing to a screen's height.
+void TestVideoGrid::aCanvasGrownAPixelAtATimeGrowsInSteps() {
+	QImage canvas;
+	int growths = 0;
+
+	for (int y = 0; y + 16 <= VideoGrid::MAX_SURFACE_HEIGHT; ++y) {
+		QVERIFY(ControlledDecodeGrid::growToFit(canvas, 0, y, 16, 16, QSize(), growths));
+	}
+
+	QCOMPARE(canvas.size(), QSize(16, VideoGrid::MAX_SURFACE_HEIGHT));
+
+	const int bound =
+		VideoGrid::MAX_EXACT_CANVAS_GROWTHS + VideoGrid::MAX_SURFACE_HEIGHT / VideoGrid::CANVAS_GROWTH_STEP + 1;
+	QVERIFY2(growths <= bound, qPrintable(QStringLiteral("%1 enlargements").arg(growths)));
+
+	// The first few are still exact: a tile just past the canvas makes it just big enough.
+	QImage exact;
+	int few = 0;
+	QVERIFY(ControlledDecodeGrid::growToFit(exact, 0, 0, 64, 64, QSize(), few));
+	QVERIFY(ControlledDecodeGrid::growToFit(exact, 64, 64, 64, 64, QSize(), few));
+	QCOMPARE(exact.size(), QSize(128, 128));
 }
 
 void TestVideoGrid::nonJpegDataIsRefused() {

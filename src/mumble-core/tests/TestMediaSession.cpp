@@ -330,6 +330,77 @@ CORE_TEST(videoReceiverPacesRetransmissionRequests) {
 	CHECK_EQ(later.packetsToSend.size(), VideoReceiver::MAX_NACK_MESSAGES_PER_SECOND);
 }
 
+// Once a second's retransmission requests are spent, the pass that looks for lost fragments waits for the next
+// second: nothing it found could be sent, and it walks every incomplete unit held, on the thread that also
+// carries voice.
+CORE_TEST(aSpentRequestBudgetSkipsTheLossPass) {
+	VideoCryptState server;
+	VideoCryptState client;
+	CHECK(server.deriveFromSessionKey(SESSION_KEY, true));
+	CHECK(client.deriveFromSessionKey(SESSION_KEY, false));
+
+	VideoReceiver receiver;
+	VideoReceiveEvents events;
+	std::uint64_t now = 1'000'000;
+	for (std::uint32_t stream = 1; stream <= VideoReceiver::MAX_NACK_MESSAGES_PER_SECOND + 10; stream++) {
+		receiver.receive(client, relayedUnit(server, 7, stream, 1, 3000)[0], now, events);
+	}
+
+	now += VIDEO_NACK_DELAY_USEC + VideoReceiver::NACK_COLLECT_INTERVAL_USEC;
+	const std::uint64_t windowStart = now;
+	VideoReceiveEvents spent;
+	receiver.receive(client, relayedUnit(server, 7, 999, 1, 3000)[0], now, spent);
+	CHECK_EQ(spent.packetsToSend.size(), VideoReceiver::MAX_NACK_MESSAGES_PER_SECOND);
+
+	// Later in the same second, ten units are still waiting to be asked for, and are not even looked at.
+	now += VideoReceiver::NACK_COLLECT_INTERVAL_USEC;
+	VideoReceiveEvents within;
+	receiver.receive(client, relayedUnit(server, 7, 998, 1, 3000)[0], now, within);
+	CHECK(within.collectedNacks);
+	CHECK(within.packetsToSend.empty());
+	CHECK_EQ(within.unitsRequested, 0u);
+
+	// The next second, they are.
+	now = windowStart + 1'000'000;
+	VideoReceiveEvents next;
+	receiver.receive(client, relayedUnit(server, 7, 997, 1, 3000)[0], now, next);
+	CHECK(next.unitsRequested > 0);
+	CHECK(!next.packetsToSend.empty());
+}
+
+// A unit missing more fragments than one datagram can name is split across messages that each fit, as it was
+// when every unit added re-measured the whole message.
+CORE_TEST(retransmissionRequestsAreSplitToFitADatagram) {
+	VideoCryptState server;
+	VideoCryptState client;
+	CHECK(server.deriveFromSessionKey(SESSION_KEY, true));
+	CHECK(client.deriveFromSessionKey(SESSION_KEY, false));
+
+	// Large units with only their first fragment arrived: each is missing well over a hundred, so lists them.
+	VideoReceiver receiver;
+	VideoReceiveEvents events;
+	std::uint64_t now = 1'000'000;
+	for (std::uint64_t frame = 1; frame <= 12; frame++) {
+		receiver.receive(client, relayedUnit(server, 7, 3, frame, 150'000)[0], now, events);
+	}
+
+	now += VIDEO_NACK_DELAY_USEC + VideoReceiver::NACK_COLLECT_INTERVAL_USEC;
+	VideoReceiveEvents later;
+	receiver.receive(client, relayedUnit(server, 7, 4, 1, 100)[0], now, later);
+	CHECK_EQ(later.unitsRequested, 12u);
+	CHECK(later.packetsToSend.size() > 1);
+
+	int units = 0;
+	for (const Bytes &packet : later.packetsToSend) {
+		CHECK(packet.size() <= MAX_VIDEO_PLAINTEXT_SIZE);
+
+		MumbleUDP::VideoNack nack;
+		CHECK(nack.ParseFromArray(packet.data() + 1, static_cast< int >(packet.size() - 1)));
+		units += nack.units_size();
+	}
+	CHECK_EQ(units, 12);
+}
+
 // Re-delivering the session key must not restart the sequence counter.
 //
 // The nonce is the derived base followed by the sequence, and the base is a pure function of the key, so

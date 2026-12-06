@@ -8,6 +8,7 @@
 #include "AudioOutputScreenShare.h"
 #include "Mumble.pb.h"
 #include "StreamVolumeSlider.h"
+#include "VideoEncoder.h"
 #include "VideoFrameDump.h"
 
 #include <QtConcurrent/QtConcurrentRun>
@@ -1471,7 +1472,8 @@ static bool isWholeFrameCodec(int codec) {
 		   || codec == MumbleProto::VideoState_Codec_H264;
 }
 
-bool VideoGrid::growToFit(QImage &canvas, int x, int y, int width, int height) {
+bool VideoGrid::growToFit(QImage &canvas, int x, int y, int width, int height, const QSize &announced,
+						  int &growths) {
 	if (width <= 0 || height <= 0) {
 		return false;
 	}
@@ -1488,9 +1490,27 @@ bool VideoGrid::growToFit(QImage &canvas, int x, int y, int width, int height) {
 		return true;
 	}
 
+	// At least the announced size: a sender of this software keeps its tiles inside it, so the canvas is made
+	// once. Otherwise exactly what the tile needs, a few times over - a sender that announced nothing is filled
+	// in row by row - and then in steps, because every enlargement copies the whole canvas. Without the steps,
+	// a sender moving each tile a pixel further out had the viewer copy a screen-sized picture thousands of times.
+	int newWidth  = std::max(neededWidth, std::min(announced.width(), MAX_SURFACE_WIDTH));
+	int newHeight = std::max(neededHeight, std::min(announced.height(), MAX_SURFACE_HEIGHT));
+
+	if (growths >= MAX_EXACT_CANVAS_GROWTHS) {
+		if (newWidth > canvas.width()) {
+			newWidth = std::min(MAX_SURFACE_WIDTH, std::max(newWidth, canvas.width() + CANVAS_GROWTH_STEP));
+		}
+		if (newHeight > canvas.height()) {
+			newHeight = std::min(MAX_SURFACE_HEIGHT, std::max(newHeight, canvas.height() + CANVAS_GROWTH_STEP));
+		}
+	}
+
+	++growths;
+
 	// Copied into a larger canvas rather than reallocated blank, so tiles already received survive a
 	// resize. A sender whose resolution changes otherwise flashes back to black.
-	QImage grown(neededWidth, neededHeight, QImage::Format_RGB32);
+	QImage grown(newWidth, newHeight, QImage::Format_RGB32);
 	grown.fill(Qt::black);
 
 	if (!canvas.isNull()) {
@@ -1503,7 +1523,71 @@ bool VideoGrid::growToFit(QImage &canvas, int x, int y, int width, int height) {
 	return true;
 }
 
+/// Whether a JPEG is sequential, baseline or extended: the only kind TiledImageEncoder writes. Read from the
+/// markers before the first scan; a progressive or any other kind of frame header, or none, is a no.
+static bool isSequentialJpeg(const QByteArray &data) {
+	const auto *bytes    = reinterpret_cast< const unsigned char * >(data.constData());
+	const qsizetype size = data.size();
+
+	if (size < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+		return false;
+	}
+
+	qsizetype pos = 2;
+
+	while (pos + 4 <= size) {
+		if (bytes[pos] != 0xFF) {
+			return false;
+		}
+
+		const unsigned char marker = bytes[pos + 1];
+
+		if (marker == 0xFF) {
+			// Fill byte before a marker.
+			++pos;
+			continue;
+		}
+
+		if (marker == 0xC0 || marker == 0xC1) {
+			return true;
+		}
+
+		// Every other frame header: progressive (C2), lossless (C3), hierarchical (C5-C7) and the arithmetic
+		// ones (C9-CB, CD-CF). C4, C8 and CC are tables and a reserved code, not frames.
+		if (marker >= 0xC2 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+			return false;
+		}
+
+		// A scan or the end before any frame header.
+		if (marker == 0xDA || marker == 0xD9) {
+			return false;
+		}
+
+		// Markers that stand alone, without a length.
+		if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
+			pos += 2;
+			continue;
+		}
+
+		const qsizetype length = (static_cast< qsizetype >(bytes[pos + 2]) << 8) | bytes[pos + 3];
+
+		if (length < 2) {
+			return false;
+		}
+
+		pos += 2 + length;
+	}
+
+	return false;
+}
+
 QImage VideoGrid::decodeJpegTile(const QByteArray &payload) {
+	// Sequential JPEG only, which is all TiledImageEncoder writes. A progressive one is decoded in a pass over
+	// the whole picture for each of its scans, and a few hundred bytes can ask for a great many.
+	if (!isSequentialJpeg(payload)) {
+		return QImage();
+	}
+
 	// Explicitly JPEG rather than letting Qt sniff the format. Sniffing would let a sender pick the
 	// decoder by crafting a header, which turns every image format Qt supports into attack surface.
 	QBuffer buffer;
@@ -1512,11 +1596,12 @@ QImage VideoGrid::decodeJpegTile(const QByteArray &payload) {
 
 	QImageReader reader(&buffer, "jpeg");
 
-	// The size is read from the header first. A tile larger than a surface can ever be is refused by
-	// growToFit() anyway, but only once it has been decoded, and a few hundred bytes of JPEG can declare
-	// a picture of hundreds of megabytes.
+	// The size is read from the header first, and a tile bigger than the encoder ever makes is refused before
+	// anything is decoded: a few hundred bytes of JPEG can declare a picture of hundreds of megabytes, and even
+	// a screen-sized one is a whole screen's decode for one tile.
 	const QSize size = reader.size();
-	if (!size.isValid() || size.width() > MAX_SURFACE_WIDTH || size.height() > MAX_SURFACE_HEIGHT) {
+	if (!size.isValid() || size.width() > TiledImageEncoder::MAX_TILE_SIZE
+		|| size.height() > TiledImageEncoder::MAX_TILE_SIZE) {
 		return QImage();
 	}
 
@@ -1823,7 +1908,8 @@ QString VideoGrid::senderName(unsigned int senderSession) const {
 	return it == m_senderNames.end() ? QString() : it->second;
 }
 
-void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID, int sourceKind, int codec) {
+void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID, int sourceKind, int codec,
+							   unsigned int width, unsigned int height) {
 	const std::uint64_t key = surfaceKey(senderSession, streamID);
 	const bool isNewSurface = m_surfaces.find(key) == m_surfaces.end();
 	bool resumeWatching     = false;
@@ -1854,6 +1940,7 @@ void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID
 					}
 				}
 
+				cancelPendingTiles(it->second);
 				it                   = m_surfaces.erase(it);
 				senderAlreadyPresent = true;
 				continue;
@@ -1895,13 +1982,15 @@ void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID
 	// id changes whenever the codec, source or dimensions do, so nothing about the old content carries
 	// over - least of all a decoder holding reference frames from different content.
 	if (surface.streamID != streamID || surface.codec != codec) {
+		cancelPendingTiles(surface);
 		surface.pendingTiles.clear();
 		surface.pendingByPosition.clear();
 		surface.refreshAfterOverload = false;
 		surface.vp8Held.clear();
 		surface.vp8GapSinceMsec     = 0;
 		surface.vp8RequestedThrough = 0;
-		surface.canvas = QImage();
+		surface.canvas        = QImage();
+		surface.canvasGrowths = 0;
 		surface.vp8.reset();
 #ifdef USE_H264
 		// The same reasoning as surface.vp8 above, and it was missed here: an H264Decoder carries the
@@ -1936,6 +2025,13 @@ void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID
 	surface.streamID      = streamID;
 	surface.codec         = codec;
 	surface.sourceKind    = sourceKind;
+
+	// Where a tiled canvas starts (growToFit()). Only within what a surface may be, whatever was announced.
+	surface.announcedSize =
+		(width > 0 && height > 0)
+			? QSize(static_cast< int >(std::min(width, static_cast< unsigned int >(MAX_SURFACE_WIDTH))),
+					static_cast< int >(std::min(height, static_cast< unsigned int >(MAX_SURFACE_HEIGHT))))
+			: QSize();
 
 	// A share that starts while the preference is on is hidden from the outset.
 	surface.hiddenByPreference = m_remoteVideoHidden;
@@ -1985,6 +2081,7 @@ void VideoGrid::setWatching(unsigned int senderSession, unsigned int streamID, b
 	it->second.watching = watching;
 	if (!watching) {
 		++it->second.pendingUnsubscriptions;
+		cancelPendingTiles(it->second);
 		it->second.pendingTiles.clear();
 		it->second.pendingByPosition.clear();
 		it->second.refreshAfterOverload = false;
@@ -2625,6 +2722,12 @@ void VideoGrid::applyReadyTiles(unsigned int senderSession, unsigned int streamI
 	}
 }
 
+void VideoGrid::cancelPendingTiles(const Surface &surface) {
+	for (const std::shared_ptr< PendingTile > &tile : surface.pendingTiles) {
+		tile->superseded.store(true, std::memory_order_relaxed);
+	}
+}
+
 void VideoGrid::onTiledImageTileDecoded(unsigned int senderSession, unsigned int streamID, unsigned int x,
 										unsigned int y, QImage tile, quint64 frameNumber) {
 	// Re-looked-up rather than captured by reference at dispatch time: this decode ran on a background
@@ -2740,7 +2843,8 @@ void VideoGrid::applyDecodedTile(std::uint64_t key, Surface &surface, unsigned i
 		// A tile of a larger picture is a different matter, and still goes below.
 		surface.canvas = tile;
 	} else {
-		if (!growToFit(surface.canvas, static_cast< int >(x), static_cast< int >(y), tile.width(), tile.height())) {
+		if (!growToFit(surface.canvas, static_cast< int >(x), static_cast< int >(y), tile.width(), tile.height(),
+					   surface.announcedSize, surface.canvasGrowths)) {
 			return;
 		}
 
@@ -2934,6 +3038,7 @@ void VideoGrid::removeSender(unsigned int senderSession, unsigned int streamID) 
 	// show, and leaving it open would be the frozen-last-frame problem with an extra window around it.
 	destroyPipWindow(it->first);
 
+	cancelPendingTiles(it->second);
 	m_surfaces.erase(it);
 	emit senderCountChanged(tileCount());
 	relayout();
@@ -2946,6 +3051,7 @@ void VideoGrid::removeSender(unsigned int senderSession) {
 		if (it->second.senderSession == senderSession) {
 			destroyPipWindow(it->first);
 
+			cancelPendingTiles(it->second);
 			it         = m_surfaces.erase(it);
 			removedAny = true;
 		} else {
@@ -3034,6 +3140,9 @@ void VideoGrid::clear() {
 
 	const bool hadAnything = !m_surfaces.empty() || !m_selfCameraFrame.isNull() || !m_selfScreenFrame.isNull();
 
+	for (const auto &entry : m_surfaces) {
+		cancelPendingTiles(entry.second);
+	}
 	m_surfaces.clear();
 	m_senderNames.clear();
 	m_shareVolumePercent.clear();

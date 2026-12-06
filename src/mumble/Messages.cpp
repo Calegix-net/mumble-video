@@ -1424,7 +1424,7 @@ void MainWindow::msgVideoState(const MumbleProto::VideoState &msg) {
 	// at that moment. Refusing them here instead meant the grid had nothing to put back.
 	if (m_videoGrid && msg.codec() != MumbleProto::VideoState_Codec_OpusAudio) {
 		m_videoGrid->setStreamCodec(msg.session(), msg.stream_id(), static_cast< int >(msg.source_kind()),
-									static_cast< int >(msg.codec()));
+									static_cast< int >(msg.codec()), msg.width(), msg.height());
 
 		// Named after the surface exists, since that is what holds the label.
 		if (ClientUser *sender = ClientUser::get(msg.session())) {

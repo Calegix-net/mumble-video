@@ -5,6 +5,8 @@
 
 #include "VideoReceiver.h"
 
+#include <google/protobuf/io/coded_stream.h>
+
 #include <map>
 #include <utility>
 
@@ -83,6 +85,18 @@ namespace Protocol {
 	void VideoReceiver::collectNacks(std::uint64_t nowUsec, VideoReceiveEvents &events) {
 		events.collectedNacks = true;
 
+		if (nowUsec - m_nackWindowStartUsec >= 1000 * 1000) {
+			m_nackWindowStartUsec  = nowUsec;
+			m_nackMessagesInWindow = 0;
+		}
+
+		// This second's requests are spent, so nothing found now could be sent before the next one: the pass is
+		// skipped, not run for nothing. It walks every incomplete unit held, and a stream of many small units
+		// made that costly every NACK_COLLECT_INTERVAL_USEC, on the thread that also carries voice.
+		if (m_nackMessagesInWindow >= MAX_NACK_MESSAGES_PER_SECOND) {
+			return;
+		}
+
 		std::vector< VideoNackRequest > requests;
 		m_reassembler.collectNacks(nowUsec, requests);
 
@@ -91,11 +105,6 @@ namespace Protocol {
 		}
 		events.unitsRequested += requests.size();
 
-		if (nowUsec - m_nackWindowStartUsec >= 1000 * 1000) {
-			m_nackWindowStartUsec  = nowUsec;
-			m_nackMessagesInWindow = 0;
-		}
-
 		// Messages per stream, each carrying up to MAX_VIDEO_NACK_UNITS of it. More than one where a
 		// stream has more missing units than that: the units beyond the first batch used to be dropped on
 		// the floor while still being counted as asked for, so the same first 32 won every time and the
@@ -103,6 +112,15 @@ namespace Protocol {
 		struct Batch {
 			MumbleUDP::VideoNack message;
 			std::vector< const VideoNackRequest * > requests;
+			/// How long message is encoded, kept as units go in and out. ByteSizeLong() walks every unit, and
+			/// asking it after each one made a batch cost the square of its units.
+			std::size_t bytes = 0;
+		};
+
+		// One unit's share of its message: field 3, length-delimited, so a one-byte tag, the length, the unit.
+		const auto unitBytes = [](const MumbleUDP::VideoNack::Unit &unit) -> std::size_t {
+			const std::size_t size = unit.ByteSizeLong();
+			return 1 + google::protobuf::io::CodedOutputStream::VarintSize64(size) + size;
 		};
 
 		std::map< std::pair< std::uint32_t, std::uint32_t >, std::vector< Batch > > batches;
@@ -118,13 +136,16 @@ namespace Protocol {
 				for (std::uint32_t index : request.missingIndices) {
 					unit->add_missing_indices(index);
 				}
+				b.bytes += unitBytes(*unit);
 				b.requests.push_back(&request);
 			};
 			const auto newBatch = [&]() -> Batch & {
 				forStream.emplace_back();
-				forStream.back().message.set_sender_session(request.senderSession);
-				forStream.back().message.set_stream_id(request.streamID);
-				return forStream.back();
+				Batch &b = forStream.back();
+				b.message.set_sender_session(request.senderSession);
+				b.message.set_stream_id(request.streamID);
+				b.bytes = b.message.ByteSizeLong();
+				return b;
 			};
 
 			if (forStream.empty()) {
@@ -142,9 +163,9 @@ namespace Protocol {
 			// datagram; left unsplit, encodeVideoNackPacket() would refuse the whole message and none of
 			// those units would be asked for. One unit always fits alone (its indices are fragment numbers
 			// below MAX_VIDEO_FRAGMENTS_PER_UNIT), so moving the last one out can never loop.
-			if ((current.message.units_size() > MAX_VIDEO_NACK_UNITS
-				 || 1 + current.message.ByteSizeLong() > MAX_VIDEO_PLAINTEXT_SIZE)
+			if ((current.message.units_size() > MAX_VIDEO_NACK_UNITS || 1 + current.bytes > MAX_VIDEO_PLAINTEXT_SIZE)
 				&& current.message.units_size() > 1) {
+				current.bytes -= unitBytes(current.message.units(current.message.units_size() - 1));
 				current.message.mutable_units()->RemoveLast();
 				current.requests.pop_back();
 				addUnit(newBatch());

@@ -43,7 +43,7 @@ void TiledImageEncoder::updateReference(const QImage &source, int x, int y, int 
 }
 
 void TiledImageEncoder::setTileSize(int pixels) {
-	m_tileSize = std::clamp(pixels, 16, 1024);
+	m_tileSize = std::clamp(pixels, 16, MAX_TILE_SIZE);
 	reset();
 }
 

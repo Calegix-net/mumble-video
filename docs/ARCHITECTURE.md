@@ -273,6 +273,12 @@ painted into a canvas grown to fit the claim, which at the surface bound is 33 M
 copy on the GUI thread for every frame of the share. Canvas growth is bounded by `MAX_SURFACE_WIDTH` and
 `MAX_SURFACE_HEIGHT` regardless.
 
+A tiled share's canvas starts at the size its stream announced, and after 16 growths to fit a tile exactly
+it grows by at least 256 pixels each way: every growth copies the whole canvas on the GUI thread, and a
+sender growing it a pixel at a time could otherwise freeze the viewer. A JPEG tile is decoded only if it is
+what `TiledImageEncoder` writes, baseline or extended sequential and no larger than its 1024-pixel tiles;
+tiles still queued for decoding are cancelled when the stream stops being watched.
+
 ### Share audio
 
 A screen share's audio is a second stream beside the picture, announced with codec `OpusAudio` so it

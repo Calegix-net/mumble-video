@@ -105,6 +105,10 @@ public:
 	void setTileSize(int pixels);
 	int tileSize() const { return m_tileSize; }
 
+	/// The longest tile edge setTileSize() allows. A viewer refuses a bigger tile without decoding it
+	/// (VideoGrid::decodeJpegTile()), since this software never sends one.
+	static constexpr int MAX_TILE_SIZE = 1024;
+
 	/**
 	 * Baseline JPEG quality, 1-100. A tile that does not fit is retried below this.
 	 */
