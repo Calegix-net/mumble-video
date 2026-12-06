@@ -103,6 +103,19 @@ namespace Protocol {
 	// How long a sender keeps what it sent, to answer retransmission requests from, and how much of it.
 	constexpr std::uint64_t VIDEO_RESEND_HISTORY_USEC = 1000 * 1000;
 	constexpr std::size_t VIDEO_RESEND_HISTORY_BYTES  = 8 * 1024 * 1024;
+	// What a sender re-sends per second, at most: in all, and to any one requester. The total stops requests
+	// from multiplying the sender's uplink, whatever receivers ask for, and is well above what real loss
+	// needs. The share per requester is there because the server relays every re-sent fragment to every
+	// viewer of the stream, not only to the one who asked: without it one viewer, lossy or asking on
+	// purpose, could use the whole budget and starve the repairs the others need. A quarter, about
+	// 2 Mbit/s: a tenth of the heaviest stream a server allows by default, and far more than ordinary loss
+	// on one viewer's link costs.
+	constexpr std::size_t VIDEO_RESEND_BYTES_PER_SECOND               = 1024 * 1024;
+	constexpr std::size_t VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND = 256 * 1024;
+	// How many times a sender answers one requester's requests for the same unit: each attempt the
+	// requester's reassembler makes, and one whole-frame request from its decoder for a frame of which
+	// nothing arrived. Asking more often than that repairs nothing; it only gets the same bytes again.
+	constexpr unsigned int VIDEO_RESEND_ANSWERS_PER_UNIT = VIDEO_NACK_MAX_ATTEMPTS + 1;
 
 	/// One incomplete unit a receiver would like re-sent. missingFragments: bit i = fragment i missing.
 	struct VideoNackRequest {
@@ -113,6 +126,67 @@ namespace Protocol {
 		std::uint64_t missingFragments = 0;
 		// Every missing fragment by index, for a unit of more than 64 fragments; missingFragments is then 0.
 		std::vector< std::uint32_t > missingIndices;
+	};
+
+	/**
+	 * Brings a retransmission request (VideoNack) into the shape a conforming receiver gives it. The server
+	 * applies this before forwarding a request, and the sender before answering one.
+	 *
+	 * A receiver names each unit once, and each missing fragment of it once, below
+	 * MAX_VIDEO_FRAGMENTS_PER_UNIT. Nothing held a request to that, and a sender re-sends whatever is named,
+	 * duplicates included: one datagram naming fragment 0 a few hundred times was that many re-sends, each
+	 * relayed to every viewer of the stream. So a repeated unit is dropped (the first stays), a unit's
+	 * fragment indices are sorted, made unique and cut to that range, and the units are cut to
+	 * MAX_VIDEO_NACK_UNITS. A unit whose indices all fall outside the range is dropped as well, rather than
+	 * left with an empty list, which would ask for the whole unit.
+	 *
+	 * @returns Whether any unit is left to ask for.
+	 */
+	bool sanitizeVideoNack(MumbleUDP::VideoNack &nack);
+
+	/**
+	 * How much a sender re-sends in answer to retransmission requests: VIDEO_RESEND_BYTES_PER_SECOND in all,
+	 * no more than VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND of it to any one requester, and any one unit
+	 * at most VIDEO_RESEND_ANSWERS_PER_UNIT times per requester. Requesters are told apart by the session the
+	 * server stamps on every request it forwards (VideoNack.requester_session), which no client can set.
+	 *
+	 * The answers are counted per unit only for units the sender still holds, which it keeps for
+	 * VIDEO_RESEND_HISTORY_USEC: the caller must not answer for an older one. Time is the caller's, in
+	 * microseconds from any fixed start and never going back, so that this can be tested without a clock.
+	 */
+	class VideoResendLimiter {
+	public:
+		/// Whether to answer @p requester's request for this unit. Counted as an answer if so.
+		bool admitUnit(std::uint32_t requester, std::uint32_t streamID, std::uint64_t frameNumber, std::uint32_t unitID,
+					   std::uint64_t nowUsec);
+
+		/// Whether @p bytes more may be re-sent to @p requester now. Counted if so.
+		bool spend(std::uint32_t requester, std::size_t bytes, std::uint64_t nowUsec);
+
+	private:
+		static constexpr std::uint64_t WINDOW_USEC = 1000 * 1000;
+		static_assert(VIDEO_RESEND_HISTORY_USEC <= WINDOW_USEC,
+					  "answers per unit are counted over two windows, which must cover how long a unit is held");
+
+		struct AnswerKey {
+			std::uint32_t requester;
+			std::uint32_t streamID;
+			std::uint64_t frameNumber;
+			std::uint32_t unitID;
+
+			bool operator<(const AnswerKey &other) const;
+		};
+
+		/// Starts a new window once the current one is WINDOW_USEC old.
+		void roll(std::uint64_t nowUsec);
+
+		std::uint64_t m_windowStartUsec = 0;
+		std::size_t m_windowBytes       = 0;
+		std::map< std::uint32_t, std::size_t > m_requesterBytes;
+		/// Answers per unit in this window and in the one before. A unit is answered only while it is held,
+		/// for no longer than one window, so its answers all fall within two consecutive windows.
+		std::map< AnswerKey, unsigned int > m_answers;
+		std::map< AnswerKey, unsigned int > m_previousAnswers;
 	};
 
 	/**

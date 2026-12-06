@@ -194,6 +194,13 @@ Two independent mechanisms, and they escalate:
 `VideoNack` deliberately rides UDP, because under packet loss TCP holds every later message back until a
 lost segment is retransmitted.
 
+What a request can make a sender re-send is bounded at both ends, because the server relays every re-sent
+fragment to every viewer, not only to the one who asked. The server forwards a request only in the shape a
+real receiver sends it (each unit once, each fragment once, at most 32 units: `sanitizeVideoNack`), and the
+sender checks the same again. The sender re-sends at most 1 MiB/s in all and 256 KiB/s of it to any one
+requester, and any one unit at most four times per requester (`VideoResendLimiter`), so one viewer, lossy
+or asking on purpose, cannot take the repairs the others need.
+
 **There is no congestion control.** The sender transmits at its configured bitrate whatever the path can
 carry. `VideoSubscribe` reserves `observed_loss_permille`, `last_complete_frame` and
 `preferred_bandwidth` for the feedback that would drive one; nothing fills them in. Measured

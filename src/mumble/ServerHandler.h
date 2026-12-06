@@ -152,9 +152,9 @@ protected:
 	std::map< SentUnitKey, SentUnit > m_sentHistory;
 	std::deque< SentUnitKey > m_sentOrder;
 	std::size_t m_sentHistoryBytes = 0;
-	/// Re-sent bytes in the current second, capped so a flood of requests cannot multiply the uplink.
-	std::uint64_t m_resendWindowStartUsec = 0;
-	std::size_t m_resendWindowBytes       = 0;
+	/// What retransmission requests may make this client re-send: per second in all, per requester, and how
+	/// often the same unit. Touched only where m_sentHistory is.
+	Mumble::Protocol::VideoResendLimiter m_resendLimiter;
 
 	/// Encrypts and sends one plaintext video fragment. False if there is nowhere to send it.
 	bool sendVideoPacket(const std::vector< Mumble::Protocol::byte > &packet);

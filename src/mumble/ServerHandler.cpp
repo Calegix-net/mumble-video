@@ -506,32 +506,38 @@ bool ServerHandler::sendVideoPacket(const std::vector< Mumble::Protocol::byte > 
 	return true;
 }
 
-void ServerHandler::resendVideoUnits(const MumbleUDP::VideoNack &request) {
-	// Re-sent bytes per second, at most: answering requests must never be able to multiply this client's
-	// uplink, whatever a misbehaving receiver asks for. Well above what real loss rates need.
-	constexpr std::size_t MAX_RESEND_BYTES_PER_SECOND = 1024 * 1024;
-
+void ServerHandler::resendVideoUnits(const MumbleUDP::VideoNack &received) {
 	if (!bUdp) {
 		return;
 	}
 
 	const std::uint64_t nowUsec = static_cast< std::uint64_t >(tTimestamp.elapsed().count());
 	maybeLogNackStats(nowUsec);
-	if (nowUsec - m_resendWindowStartUsec >= 1000 * 1000) {
-		m_resendWindowStartUsec = nowUsec;
-		m_resendWindowBytes     = 0;
+
+	// Answered only in the shape a real receiver sends: each unit once, each fragment once (see
+	// sanitizeVideoNack). A server of this release has already done this, but an older one forwards a request
+	// as it came.
+	MumbleUDP::VideoNack request = received;
+	if (!Mumble::Protocol::sanitizeVideoNack(request)) {
+		return;
 	}
+	const std::uint32_t requester = request.requester_session();
 
-	int units = 0;
 	for (const MumbleUDP::VideoNack::Unit &unit : request.units()) {
-		if (++units > Mumble::Protocol::MAX_VIDEO_NACK_UNITS) {
-			break;
-		}
-
 		const auto sent = m_sentHistory.find(SentUnitKey{ request.stream_id(), unit.frame_number(), unit.unit_id() });
-		if (sent == m_sentHistory.end()) {
-			// Already gone from the history: too old to be worth sending now anyway.
+		// The history is trimmed only when something new is sent, so while a stream is quiet a unit can stay
+		// in it past VIDEO_RESEND_HISTORY_USEC. It counts as gone all the same, which is also what
+		// VideoResendLimiter's count of answers per unit relies on.
+		if (sent == m_sentHistory.end()
+			|| nowUsec - sent->second.sentUsec > Mumble::Protocol::VIDEO_RESEND_HISTORY_USEC) {
+			// Too old to be worth sending now anyway.
 			++m_nackStats.unitsNoLongerHeld;
+			continue;
+		}
+		if (!m_resendLimiter.admitUnit(requester, request.stream_id(), unit.frame_number(), unit.unit_id(),
+									   nowUsec)) {
+			// This requester has had this unit as often as any loss could need it.
+			++m_nackStats.resendBudgetHit;
 			continue;
 		}
 		++m_nackStats.requestsAnswered;
@@ -540,14 +546,13 @@ void ServerHandler::resendVideoUnits(const MumbleUDP::VideoNack &request) {
 
 		const auto resend = [&](std::size_t i) {
 			const std::vector< Mumble::Protocol::byte > &fragment = fragments[i];
-			if (m_resendWindowBytes + fragment.size() > MAX_RESEND_BYTES_PER_SECOND) {
+			if (!m_resendLimiter.spend(requester, fragment.size(), nowUsec)) {
 				++m_nackStats.resendBudgetHit;
 				return false;
 			}
 			if (!sendVideoPacket(fragment)) {
 				return false;
 			}
-			m_resendWindowBytes += fragment.size();
 			++m_nackStats.fragmentsResent;
 			return true;
 		};

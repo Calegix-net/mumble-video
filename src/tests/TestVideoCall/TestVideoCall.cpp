@@ -19,6 +19,7 @@
 #include "Mumble.pb.h"
 #include "MumbleProtocol.h"
 #include "VideoFragmentation.h"
+#include "VideoReceiver.h"
 #include "VideoTransport.h"
 #include "crypto/CryptStateOCB2.h"
 
@@ -159,6 +160,61 @@ struct TestClient {
 		QByteArray body;
 
 		return waitFor(TCPMessageType::ServerSync, body);
+	}
+
+	/// Sends a retransmission request on the video channel, as a viewer does.
+	bool sendNack(const MumbleUDP::VideoNack &nack) {
+		const std::vector< byte > packet = encodeVideoNackPacket(nack);
+		std::vector< byte > datagram;
+
+		if (packet.empty() || !video.encrypt(packet, datagram)) {
+			return false;
+		}
+
+		udp.writeDatagram(reinterpret_cast< const char * >(datagram.data()), static_cast< qint64 >(datagram.size()),
+						  QHostAddress::LocalHost, port);
+
+		return true;
+	}
+
+	/// Collects video datagrams for a while, returning the retransmission requests among them.
+	std::vector< MumbleUDP::VideoNack > drainNacks(int milliseconds) {
+		std::vector< MumbleUDP::VideoNack > nacks;
+
+		QElapsedTimer timer;
+		timer.start();
+
+		while (timer.elapsed() < milliseconds) {
+			if (!udp.waitForReadyRead(150)) {
+				continue;
+			}
+
+			while (udp.hasPendingDatagrams()) {
+				std::vector< byte > buffer(MAX_MEDIA_DATAGRAM_SIZE);
+
+				const qint64 read =
+					udp.readDatagram(reinterpret_cast< char * >(buffer.data()), static_cast< qint64 >(buffer.size()));
+
+				if (read <= 0) {
+					continue;
+				}
+
+				buffer.resize(static_cast< std::size_t >(read));
+
+				std::vector< byte > plaintext;
+				if (buffer[0] != MEDIA_CHANNEL_VIDEO || video.decrypt(buffer, plaintext) != VideoCryptState::Result::Ok
+					|| plaintext.empty() || plaintext[0] != static_cast< byte >(UDPMessageType::VideoNack)) {
+					continue;
+				}
+
+				MumbleUDP::VideoNack nack;
+				if (nack.ParseFromArray(plaintext.data() + 1, static_cast< int >(plaintext.size() - 1))) {
+					nacks.push_back(nack);
+				}
+			}
+		}
+
+		return nacks;
 	}
 
 	/// The server binds a UDP peer to a user only once it has decrypted something from them, so a client
@@ -361,6 +417,7 @@ private slots:
 	void anOversizedVoicePacketCarriesNobodyElsesVoice();
 	void aVoicePacketTooBigToRelayCarriesNobodyElsesVoice();
 	void aSharerWhoDisconnectsMidStreamIsForgotten();
+	void aRetransmissionRequestNamesEachFragmentOnce();
 
 private:
 	QTemporaryDir m_dir;
@@ -1317,6 +1374,86 @@ void TestVideoCall::aSharerWhoDisconnectsMidStreamIsForgotten() {
 
 	QVERIFY2(announced.count(yolanda.session) == 1, "the remaining stream was not announced");
 	QVERIFY2(announced.count(xavier.session) == 0, "the departed sharer's stream was still announced");
+}
+
+void TestVideoCall::aRetransmissionRequestNamesEachFragmentOnce() {
+	// A viewer asks for lost fragments of a stream again through the server, and the sender re-sends whatever
+	// the request names, each fragment to every viewer. The server cut a request to MAX_VIDEO_NACK_UNITS units
+	// and otherwise forwarded it as it came, so one datagram could name a fragment hundreds of times, or the
+	// same unit again and again, or fragments no unit can have.
+	TestClient sharer;
+	TestClient viewer;
+
+	QVERIFY(sharer.connectAndAuthenticate("sharer-nack", m_port));
+	QVERIFY(viewer.connectAndAuthenticate("viewer-nack", m_port));
+
+	sharer.establishUdpPath();
+	viewer.establishUdpPath();
+	QThread::msleep(300);
+
+	MumbleProto::VideoState announcement;
+	announcement.set_stream_id(3);
+	announcement.set_active(true);
+	announcement.set_codec(MumbleProto::VideoState_Codec_VP8);
+	announcement.set_source_kind(MumbleProto::VideoState_SourceKind_Display);
+	sharer.sendTcp(announcement, TCPMessageType::VideoState);
+
+	QByteArray body;
+	QVERIFY2(viewer.waitFor(TCPMessageType::VideoState, body), "the announcement was not relayed");
+
+	MumbleProto::VideoSubscribe subscribe;
+	subscribe.set_session(sharer.session);
+	subscribe.set_stream_id(3);
+	subscribe.set_subscribe(true);
+	viewer.sendTcp(subscribe, TCPMessageType::VideoSubscribe);
+	QVERIFY2(viewer.waitFor(TCPMessageType::VideoSubscribe, body), "the subscription was not confirmed");
+
+	// First a request naming only a fragment no unit can have: there is nothing to forward.
+	MumbleUDP::VideoNack impossible;
+	impossible.set_sender_session(sharer.session);
+	impossible.set_stream_id(3);
+	MumbleUDP::VideoNack::Unit *nothing = impossible.add_units();
+	nothing->set_frame_number(1);
+	nothing->add_missing_indices(MAX_VIDEO_FRAGMENTS_PER_UNIT);
+	QVERIFY(viewer.sendNack(impossible));
+
+	// Then one naming fragment 7 of a unit 200 times over and fragment 5 once, and the same unit again. Not
+	// fragment 0: a long run of zero bytes is what makes the video encryption flip a plaintext bit on purpose
+	// (VideoCryptState::encrypt), which would change the request on its way.
+	MumbleUDP::VideoNack repeated;
+	repeated.set_sender_session(sharer.session);
+	repeated.set_stream_id(3);
+	MumbleUDP::VideoNack::Unit *unit = repeated.add_units();
+	unit->set_frame_number(2);
+	unit->set_unit_id(0);
+	for (int i = 0; i < 200; ++i) {
+		unit->add_missing_indices(7);
+	}
+	unit->add_missing_indices(5);
+	MumbleUDP::VideoNack::Unit *again = repeated.add_units();
+	again->set_frame_number(2);
+	again->set_unit_id(0);
+	again->add_missing_indices(9);
+	QVERIFY(viewer.sendNack(repeated));
+
+	const std::vector< MumbleUDP::VideoNack > forwarded = sharer.drainNacks(1500);
+
+	QVERIFY2(forwarded.size() == 1, "a request naming nothing a unit can have was forwarded, or none was");
+	QCOMPARE(forwarded[0].requester_session(), viewer.session);
+	QCOMPARE(forwarded[0].units_size(), 1);
+
+	const std::vector< std::uint32_t > indices(forwarded[0].units(0).missing_indices().begin(),
+											   forwarded[0].units(0).missing_indices().end());
+
+	QString got;
+	for (const std::uint32_t index : indices) {
+		got += QString::number(index) + QLatin1Char(' ');
+	}
+	QVERIFY2(indices == (std::vector< std::uint32_t >{ 5, 7 }),
+			 qPrintable(QStringLiteral("forwarded for frame %1 unit %2, fragments: %3")
+							.arg(forwarded[0].units(0).frame_number())
+							.arg(forwarded[0].units(0).unit_id())
+							.arg(got)));
 }
 
 QTEST_MAIN(TestVideoCall)

@@ -1801,9 +1801,12 @@ void Server::relayVideoNack(ServerUser *requester, const std::vector< Mumble::Pr
 		return;
 	}
 
-	// Bounds what one request can make a sender re-send; the sender enforces the same limit.
-	while (m_relayedNack.units_size() > Mumble::Protocol::MAX_VIDEO_NACK_UNITS) {
-		m_relayedNack.mutable_units()->RemoveLast();
+	// Bounds what one request can make a sender re-send: each unit once, each fragment of it once, and no more
+	// than MAX_VIDEO_NACK_UNITS units. A sender re-sends whatever is named, duplicates included, and every
+	// fragment it re-sends is relayed to every viewer, so an unchecked request let one viewer multiply a stream
+	// for all of them. A sender of this release checks again, and limits what it re-sends to any one requester.
+	if (!Mumble::Protocol::sanitizeVideoNack(m_relayedNack)) {
+		return;
 	}
 	m_relayedNack.set_requester_session(requester->uiSession);
 

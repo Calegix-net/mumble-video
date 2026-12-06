@@ -146,7 +146,151 @@ private slots:
 	void removeSenderDropsOnlyThatSender();
 	void aBusySenderDoesNotEvictOtherSenders();
 	void fragmenterReusesItsBuffers();
+	void aNackIsCutToWhatAReceiverWouldAsk();
+	void resendsAreSharedOutPerRequester();
+	void aUnitIsResentOnlyAsOftenAsLossCouldNeedIt();
 };
+
+void TestVideoFragmentation::aNackIsCutToWhatAReceiverWouldAsk() {
+	MumbleUDP::VideoNack nack;
+	nack.set_sender_session(5);
+	nack.set_stream_id(1);
+
+	// Fragments named over and over, and one no unit can have: each real one once, in order.
+	MumbleUDP::VideoNack::Unit *named = nack.add_units();
+	named->set_frame_number(10);
+	named->set_unit_id(0);
+	for (const std::uint32_t index : { 7u, 3u, 7u, 7u, MAX_VIDEO_FRAGMENTS_PER_UNIT, 3u, 0u }) {
+		named->add_missing_indices(index);
+	}
+
+	// The same unit again, asking for something else: dropped, the first one stays.
+	MumbleUDP::VideoNack::Unit *again = nack.add_units();
+	again->set_frame_number(10);
+	again->set_unit_id(0);
+	again->add_missing_indices(9);
+
+	// Only fragments no unit can have: dropped, not left as an empty list, which would ask for the whole unit.
+	MumbleUDP::VideoNack::Unit *impossible = nack.add_units();
+	impossible->set_frame_number(10);
+	impossible->set_unit_id(1);
+	impossible->add_missing_indices(MAX_VIDEO_FRAGMENTS_PER_UNIT);
+	impossible->add_missing_indices(100000);
+
+	// A whole unit, asked for by the mask: kept as it is.
+	MumbleUDP::VideoNack::Unit *whole = nack.add_units();
+	whole->set_frame_number(11);
+	whole->set_unit_id(2);
+	whole->set_missing_fragments(0);
+
+	// Then more distinct units than one request may carry.
+	for (int i = 0; i < 2 * MAX_VIDEO_NACK_UNITS; ++i) {
+		MumbleUDP::VideoNack::Unit *extra = nack.add_units();
+		extra->set_frame_number(static_cast< std::uint64_t >(20 + i));
+		extra->set_unit_id(0);
+		extra->set_missing_fragments(1);
+	}
+
+	QVERIFY(sanitizeVideoNack(nack));
+	QCOMPARE(nack.units_size(), MAX_VIDEO_NACK_UNITS);
+
+	QCOMPARE(nack.units(0).frame_number(), std::uint64_t{ 10 });
+	QCOMPARE(nack.units(0).unit_id(), 0u);
+	const std::vector< std::uint32_t > indices(nack.units(0).missing_indices().begin(),
+											   nack.units(0).missing_indices().end());
+	QCOMPARE(indices, (std::vector< std::uint32_t >{ 0, 3, 7 }));
+
+	QCOMPARE(nack.units(1).frame_number(), std::uint64_t{ 11 });
+	QCOMPARE(nack.units(1).unit_id(), 2u);
+	QCOMPARE(nack.units(1).missing_indices_size(), 0);
+	QCOMPARE(nack.units(1).missing_fragments(), std::uint64_t{ 0 });
+
+	QCOMPARE(nack.units(2).frame_number(), std::uint64_t{ 20 });
+	QCOMPARE(nack.units(MAX_VIDEO_NACK_UNITS - 1).frame_number(),
+			 static_cast< std::uint64_t >(20 + MAX_VIDEO_NACK_UNITS - 3));
+
+	// Nothing left to ask for, and the caller is told so.
+	MumbleUDP::VideoNack empty;
+	empty.add_units()->add_missing_indices(MAX_VIDEO_FRAGMENTS_PER_UNIT + 1);
+	QVERIFY(!sanitizeVideoNack(empty));
+	QCOMPARE(empty.units_size(), 0);
+
+	// And off the wire into a message used before, as the server parses every request into the same one.
+	MumbleUDP::VideoNack repeated;
+	repeated.set_sender_session(5);
+	repeated.set_stream_id(3);
+	MumbleUDP::VideoNack::Unit *repeats = repeated.add_units();
+	repeats->set_frame_number(2);
+	for (int i = 0; i < 200; ++i) {
+		repeats->add_missing_indices(0);
+	}
+	repeats->add_missing_indices(5);
+	MumbleUDP::VideoNack::Unit *sameUnit = repeated.add_units();
+	sameUnit->set_frame_number(2);
+	sameUnit->add_missing_indices(9);
+
+	std::string wire;
+	QVERIFY(repeated.SerializeToString(&wire));
+
+	QVERIFY(empty.ParseFromString(wire));
+	QVERIFY(sanitizeVideoNack(empty));
+	QCOMPARE(empty.units_size(), 1);
+	const std::vector< std::uint32_t > parsed(empty.units(0).missing_indices().begin(),
+											  empty.units(0).missing_indices().end());
+	QCOMPARE(parsed, (std::vector< std::uint32_t >{ 0, 5 }));
+}
+
+void TestVideoFragmentation::resendsAreSharedOutPerRequester() {
+	VideoResendLimiter limiter;
+	constexpr std::size_t FRAGMENT = 1000;
+	const std::uint64_t now        = 5 * 1000 * 1000;
+
+	// One requester gets its share and no more...
+	std::size_t first = 0;
+	while (limiter.spend(1, FRAGMENT, now)) {
+		first += FRAGMENT;
+	}
+	QVERIFY(first <= VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND);
+	QVERIFY(first > VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND - FRAGMENT);
+
+	// ...which leaves the rest for the others, up to the total.
+	std::size_t total = first;
+	for (std::uint32_t requester = 2; requester < 10; ++requester) {
+		while (limiter.spend(requester, FRAGMENT, now)) {
+			total += FRAGMENT;
+		}
+	}
+	QVERIFY(total <= VIDEO_RESEND_BYTES_PER_SECOND);
+	QVERIFY(total > VIDEO_RESEND_BYTES_PER_SECOND - 4 * FRAGMENT);
+
+	// Not before the second is over, and then it starts again.
+	QVERIFY(!limiter.spend(1, FRAGMENT, now + 999 * 1000));
+	QVERIFY(limiter.spend(1, FRAGMENT, now + 1000 * 1000));
+}
+
+void TestVideoFragmentation::aUnitIsResentOnlyAsOftenAsLossCouldNeedIt() {
+	VideoResendLimiter limiter;
+	const std::uint64_t start = 5 * 1000 * 1000;
+
+	// As often as a receiver asks for a unit it is missing: each reassembler attempt and one from the decoder.
+	std::uint64_t now = start;
+	for (unsigned int i = 0; i < VIDEO_RESEND_ANSWERS_PER_UNIT; ++i, now += VIDEO_NACK_RETRY_USEC) {
+		QVERIFY(limiter.admitUnit(1, 0, 100, 0, now));
+	}
+	QVERIFY(!limiter.admitUnit(1, 0, 100, 0, now));
+
+	// Someone else asking for the same unit, or this requester for another one, is counted apart.
+	QVERIFY(limiter.admitUnit(2, 0, 100, 0, now));
+	QVERIFY(limiter.admitUnit(1, 0, 100, 1, now));
+	QVERIFY(limiter.admitUnit(1, 0, 101, 0, now));
+	QVERIFY(limiter.admitUnit(1, 1, 100, 0, now));
+
+	// Into the next second the count still holds, as the sender can still hold the unit...
+	QVERIFY(!limiter.admitUnit(1, 0, 100, 0, start + 1000 * 1000 + 1));
+
+	// ...but not once no sender could, by which time it would not be answered anyway.
+	QVERIFY(limiter.admitUnit(1, 0, 100, 0, start + 3 * 1000 * 1000));
+}
 
 void TestVideoFragmentation::aBusySenderDoesNotEvictOtherSenders() {
 	VideoReassembler reassembler;

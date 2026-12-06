@@ -9,6 +9,7 @@
 #include <cassert>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <tuple>
 
 namespace Mumble {
@@ -23,6 +24,116 @@ namespace Protocol {
 
 	bool operator!=(const VideoUnitHeader &lhs, const VideoUnitHeader &rhs) {
 		return !(lhs == rhs);
+	}
+
+	bool sanitizeVideoNack(MumbleUDP::VideoNack &nack) {
+		auto &units = *nack.mutable_units();
+		std::set< std::pair< std::uint64_t, std::uint32_t > > seen;
+		int kept = 0;
+
+		for (int i = 0; i < units.size() && kept < MAX_VIDEO_NACK_UNITS; ++i) {
+			MumbleUDP::VideoNack::Unit &unit = *units.Mutable(i);
+
+			if (!seen.emplace(unit.frame_number(), unit.unit_id()).second) {
+				continue;
+			}
+
+			if (unit.missing_indices_size() > 0) {
+				std::vector< std::uint32_t > indices(unit.missing_indices().begin(), unit.missing_indices().end());
+				std::sort(indices.begin(), indices.end());
+				indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+				indices.erase(std::lower_bound(indices.begin(), indices.end(), MAX_VIDEO_FRAGMENTS_PER_UNIT),
+							  indices.end());
+
+				if (indices.empty()) {
+					continue;
+				}
+
+				unit.clear_missing_indices();
+				for (const std::uint32_t index : indices) {
+					unit.add_missing_indices(index);
+				}
+			}
+
+			if (kept != i) {
+				units.SwapElements(kept, i);
+			}
+			++kept;
+		}
+
+		while (units.size() > kept) {
+			units.RemoveLast();
+		}
+
+		return kept > 0;
+	}
+
+	bool VideoResendLimiter::AnswerKey::operator<(const AnswerKey &other) const {
+		return std::tie(requester, streamID, frameNumber, unitID)
+			   < std::tie(other.requester, other.streamID, other.frameNumber, other.unitID);
+	}
+
+	void VideoResendLimiter::roll(std::uint64_t nowUsec) {
+		const std::uint64_t age = nowUsec - m_windowStartUsec;
+
+		if (age < WINDOW_USEC) {
+			return;
+		}
+
+		// Two windows on, nothing counted in the last one can still be held.
+		if (age < 2 * WINDOW_USEC) {
+			m_previousAnswers = std::move(m_answers);
+		} else {
+			m_previousAnswers.clear();
+		}
+		m_answers.clear();
+		m_requesterBytes.clear();
+		m_windowBytes     = 0;
+		m_windowStartUsec = nowUsec;
+	}
+
+	bool VideoResendLimiter::admitUnit(std::uint32_t requester, std::uint32_t streamID, std::uint64_t frameNumber,
+									   std::uint32_t unitID, std::uint64_t nowUsec) {
+		roll(nowUsec);
+
+		const AnswerKey key{ requester, streamID, frameNumber, unitID };
+
+		unsigned int answered = 0;
+		if (const auto previous = m_previousAnswers.find(key); previous != m_previousAnswers.end()) {
+			answered += previous->second;
+		}
+		const auto current = m_answers.find(key);
+		if (current != m_answers.end()) {
+			answered += current->second;
+		}
+
+		if (answered >= VIDEO_RESEND_ANSWERS_PER_UNIT) {
+			return false;
+		}
+
+		if (current != m_answers.end()) {
+			++current->second;
+		} else {
+			m_answers.emplace(key, 1);
+		}
+
+		return true;
+	}
+
+	bool VideoResendLimiter::spend(std::uint32_t requester, std::size_t bytes, std::uint64_t nowUsec) {
+		roll(nowUsec);
+
+		std::size_t &requesterBytes = m_requesterBytes[requester];
+
+		if (m_windowBytes + bytes > VIDEO_RESEND_BYTES_PER_SECOND
+			|| requesterBytes + bytes > VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND) {
+			return false;
+		}
+
+		m_windowBytes += bytes;
+		requesterBytes += bytes;
+
+		return true;
 	}
 
 
