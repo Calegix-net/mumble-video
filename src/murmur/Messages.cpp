@@ -2592,6 +2592,26 @@ void Server::msgPluginDataTransmission(ServerUser *sender, MumbleProto::PluginDa
 	}
 }
 
+/// A video permission denial: answered every time, as PERM_DENIED answers one, but written to the log at most
+/// about once a second per user (ServerUser::m_videoDenialLogBucket). PERM_DENIED logs every one, and for video
+/// a client can earn a denial with every message it sends - a stream announced where it may not share, a
+/// subscription it may not have - so each was a line in the server's log, as fast as it could send them.
+void Server::denyVideoPermission(ServerUser *user, Channel *channel, ChanACL::Perm permission) {
+	MumbleProto::PermissionDenied mppd;
+	mppd.set_permission(static_cast< unsigned int >(permission));
+	mppd.set_channel_id(channel->iId);
+	mppd.set_session(user->uiSession);
+	mppd.set_type(MumbleProto::PermissionDenied_DenyType_Permission);
+	sendMessage(user, mppd);
+
+	if (!user->m_videoDenialLogBucket.ratelimit(1)) {
+		log(user, QString("%1 not allowed to %2 in %3")
+					  .arg(user->qsName)
+					  .arg(ChanACL::permName(permission))
+					  .arg(channel->qsName));
+	}
+}
+
 /// Announcement, update or termination of a video stream by the sending client.
 ///
 /// The server owns `session`: whatever the client put there is discarded and replaced with the session
@@ -2638,16 +2658,23 @@ void Server::msgVideoState(ServerUser *uSource, MumbleProto::VideoState &msg) {
 	const auto streamKey =
 		std::make_pair(static_cast< unsigned int >(uSource->uiSession), static_cast< unsigned int >(msg.stream_id()));
 
-	// Metering is deliberately narrow: only a *redundant* re-announcement of a stream this sender already
-	// has announced as active. An end-of-stream is never metered - dropping one leaves the stream
-	// announced forever, replayed to every later joiner, the classic "dead share that will not go away".
-	// A genuine start - a stream_id not currently announced - is never metered either, and that is the fix
-	// for the symmetric failure: RATELIMIT drops silently, so a start dropped that way leaves a live share
-	// invisible to everyone. It surfaced as a camera or screen toggled off and back on faster than the
-	// message bucket refills (each toggle-on is a fresh stream_id) simply never reappearing for any viewer.
-	// Both directions of a real state change must get through; abuse is bounded elsewhere - a sender may
-	// hold at most MAX_STREAMS_PER_SENDER distinct live streams (announceStream caps it), and re-announcing
-	// one it already holds is exactly what this meters.
+	// Metering. An end-of-stream is never metered: dropping one leaves the stream announced forever, replayed
+	// to every later joiner, the classic "dead share that will not go away". It needs no meter of its own
+	// either, because only the end of an announced stream is relayed (below), so ends can never outnumber the
+	// starts that announced them.
+	//
+	// A redundant re-announcement of a stream this sender already has announced as active is metered on the
+	// video control bucket, silently.
+	//
+	// A genuine start - a stream_id not currently announced - is metered on a bucket of its own,
+	// m_videoStartBucket. It used to go unmetered, because RATELIMIT drops silently and a start dropped that
+	// way leaves a live share invisible to everyone: a camera or screen toggled off and back on faster than
+	// the message bucket refilled (each toggle-on is a fresh stream_id) simply never reappeared for any
+	// viewer. But every start, and the end that follows it, goes to everyone permitted to see the sender
+	// while this holds the voice write lock, so a client cycling stream ids as fast as it could send them
+	// stuttered voice for the whole server. So starts are counted now, on a bucket far larger than anyone
+	// toggling a share needs and apart from the subscribe and keyframe traffic m_videoControlBucket carries,
+	// and a start over it is refused out loud: the sharer is told why, rather than sharing into nothing.
 	const bool alreadyAnnounced = m_videoAnnouncements.find(streamKey) != m_videoAnnouncements.end();
 
 	if (msg.active() && alreadyAnnounced) {
@@ -2661,6 +2688,16 @@ void Server::msgVideoState(ServerUser *uSource, MumbleProto::VideoState &msg) {
 		// client may send without earning a rate-limit token - nothing worth fanning out to every user
 		// on the server for a client that just keeps sending it.
 		m_videoRouter.announceStream(uSource->uiSession, msg.stream_id(), false);
+
+		return;
+	}
+
+	if (msg.active() && !alreadyAnnounced && uSource->m_videoStartBucket.ratelimit(1)) {
+		MumbleProto::PermissionDenied mppd;
+		mppd.set_type(MumbleProto::PermissionDenied_DenyType_Text);
+		mppd.set_reason(u8(QString("Video was started too many times in a short while. Wait a few seconds, then "
+								   "share again.")));
+		sendMessage(uSource, mppd);
 
 		return;
 	}
@@ -2700,7 +2737,7 @@ void Server::msgVideoState(ServerUser *uSource, MumbleProto::VideoState &msg) {
 	// apparently successfully and being silently dropped downstream.
 	if (msg.active() && msg.codec() == MumbleProto::VideoState_Codec_OpusAudio
 		&& !mayTransmitStreamAudio(uSource)) {
-		PERM_DENIED(uSource, uSource->cChannel, ChanACL::Speak);
+		denyVideoPermission(uSource, uSource->cChannel, ChanACL::Speak);
 
 		return;
 	}
@@ -2709,7 +2746,7 @@ void Server::msgVideoState(ServerUser *uSource, MumbleProto::VideoState &msg) {
 		// Either the user may not share video here, or they already hold too many streams. Both are
 		// reported as a permission denial rather than distinguished, since the stream count is a server
 		// implementation detail and telling a client which limit it hit is of no use to it.
-		PERM_DENIED(uSource, uSource->cChannel, ChanACL::ShareVideo);
+		denyVideoPermission(uSource, uSource->cChannel, ChanACL::ShareVideo);
 
 		return;
 	}
@@ -2773,11 +2810,10 @@ void Server::msgVideoSubscribe(ServerUser *uSource, MumbleProto::VideoSubscribe 
 
 		// The channel named in the denial is the sender's, since that is the one the privilege is
 		// evaluated against. If the sender has vanished there is nothing meaningful to name, so fall back
-		// to the requester's own channel. Bound to a local first because PERM_DENIED pastes its argument
-		// straight in front of `->`, which would otherwise split a conditional expression.
+		// to the requester's own channel.
 		Channel *deniedIn = (senderUser && senderUser->cChannel) ? senderUser->cChannel : uSource->cChannel;
 
-		PERM_DENIED(uSource, deniedIn, ChanACL::ReceiveVideo);
+		denyVideoPermission(uSource, deniedIn, ChanACL::ReceiveVideo);
 		msg.set_subscribe(false);
 		msg.set_request_keyframe(false);
 		sendMessage(uSource, msg);

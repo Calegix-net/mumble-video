@@ -5,6 +5,7 @@
 
 #include "VideoRouter.h"
 
+#include <iterator>
 #include <tuple>
 #include <utility>
 
@@ -47,20 +48,11 @@ bool VideoRouter::announceStream(std::uint32_t sender, std::uint32_t streamID, b
 		}
 
 		for (std::uint32_t subscriber : it->second) {
-			const auto subIt = m_subscriptions.find(subscriber);
-
-			if (subIt != m_subscriptions.end()) {
-				subIt->second.erase(key);
-
-				if (subIt->second.empty()) {
-					m_subscriptions.erase(subIt);
-				}
-			}
+			forgetSubscription(subscriber, key);
 		}
 
 		m_streams.erase(it);
-		m_lastRelayedMsec.erase(key);
-		m_lastKeyframeRequestMsec.erase(key);
+		forgetStreamTimes(key);
 
 		return true;
 	}
@@ -97,24 +89,23 @@ bool VideoRouter::subscribe(std::uint32_t subscriber, std::uint32_t sender, std:
 
 	const auto streamIt = m_streams.find(key);
 
-	if (streamIt == m_streams.end()) {
-		return false;
-	}
-
 	if (!subscribing) {
-		streamIt->second.erase(subscriber);
-
-		const auto subIt = m_subscriptions.find(subscriber);
-
-		if (subIt != m_subscriptions.end()) {
-			subIt->second.erase(key);
-
-			if (subIt->second.empty()) {
-				m_subscriptions.erase(subIt);
-			}
+		// Always accepted, whether or not the stream exists and whether or not the subscriber may see it. It
+		// used to be refused for a stream that did not exist and accepted for one that did, before any
+		// permission check, so anyone could ask about any user and learn whether they were sharing, and on
+		// which stream ids, from a channel they could not enter. Withdrawing a subscription that is not there
+		// costs nothing; a client tidying up after a stream that has just ended does it all the time.
+		if (streamIt != m_streams.end()) {
+			streamIt->second.erase(subscriber);
 		}
 
+		forgetSubscription(subscriber, key);
+
 		return true;
+	}
+
+	if (streamIt == m_streams.end()) {
+		return false;
 	}
 
 	// Subscribing to yourself would make the server echo a client's own camera back to it, wasting
@@ -186,20 +177,10 @@ std::vector< VideoRouter::DroppedSubscription > VideoRouter::revalidate(std::vec
 
 			for (std::uint32_t subscriber : streamIt->second) {
 				dropped.push_back(DroppedSubscription{ subscriber, key.sender, key.streamID });
-
-				const auto subIt = m_subscriptions.find(subscriber);
-
-				if (subIt != m_subscriptions.end()) {
-					subIt->second.erase(key);
-
-					if (subIt->second.empty()) {
-						m_subscriptions.erase(subIt);
-					}
-				}
+				forgetSubscription(subscriber, key);
 			}
 
-			m_lastRelayedMsec.erase(key);
-			m_lastKeyframeRequestMsec.erase(key);
+			forgetStreamTimes(key);
 			streamIt = m_streams.erase(streamIt);
 
 			continue;
@@ -213,16 +194,7 @@ std::vector< VideoRouter::DroppedSubscription > VideoRouter::revalidate(std::vec
 			}
 
 			dropped.push_back(DroppedSubscription{ *subscriberIt, key.sender, key.streamID });
-
-			const auto subIt = m_subscriptions.find(*subscriberIt);
-
-			if (subIt != m_subscriptions.end()) {
-				subIt->second.erase(key);
-
-				if (subIt->second.empty()) {
-					m_subscriptions.erase(subIt);
-				}
-			}
+			forgetSubscription(*subscriberIt, key);
 
 			subscriberIt = streamIt->second.erase(subscriberIt);
 		}
@@ -261,19 +233,10 @@ void VideoRouter::removeUser(std::uint32_t session) {
 		const StreamKey key = it->first;
 
 		for (std::uint32_t subscriber : it->second) {
-			const auto otherIt = m_subscriptions.find(subscriber);
-
-			if (otherIt != m_subscriptions.end()) {
-				otherIt->second.erase(key);
-
-				if (otherIt->second.empty()) {
-					m_subscriptions.erase(otherIt);
-				}
-			}
+			forgetSubscription(subscriber, key);
 		}
 
-		m_lastRelayedMsec.erase(key);
-		m_lastKeyframeRequestMsec.erase(key);
+		forgetStreamTimes(key);
 		it = m_streams.erase(it);
 	}
 
@@ -282,6 +245,35 @@ void VideoRouter::removeUser(std::uint32_t session) {
 		fbIt = (std::get< 0 >(fbIt->first) == session || std::get< 1 >(fbIt->first) == session)
 				   ? m_lastFeedbackRelayMsec.erase(fbIt)
 				   : std::next(fbIt);
+	}
+}
+
+void VideoRouter::forgetSubscription(std::uint32_t subscriber, const StreamKey &key) {
+	const auto subIt = m_subscriptions.find(subscriber);
+
+	if (subIt == m_subscriptions.end()) {
+		return;
+	}
+
+	subIt->second.erase(key);
+
+	if (subIt->second.empty()) {
+		m_subscriptions.erase(subIt);
+	}
+}
+
+void VideoRouter::forgetStreamTimes(const StreamKey &key) {
+	m_lastRelayedMsec.erase(key);
+	m_lastKeyframeRequestMsec.erase(key);
+
+	// Feedback timestamps are kept per reporter, so a stream has one for everyone who ever reported on it,
+	// not only its subscribers now. They used to stay until one of the two users left the server, so a sharer
+	// who kept restarting their stream left one behind per viewer per stream. Keyed by reporter first, so this
+	// is a walk; it runs only when a stream ends.
+	for (auto it = m_lastFeedbackRelayMsec.begin(); it != m_lastFeedbackRelayMsec.end();) {
+		it = (std::get< 1 >(it->first) == key.sender && std::get< 2 >(it->first) == key.streamID)
+				 ? m_lastFeedbackRelayMsec.erase(it)
+				 : std::next(it);
 	}
 }
 

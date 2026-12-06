@@ -423,6 +423,7 @@ void Server::readParams() {
 	iVideoMessageBurst                 = Meta::mp->iVideoMessageBurst;
 	iVideoBandwidth                    = Meta::mp->iVideoBandwidth;
 	iVideoStreamsPerChannel            = Meta::mp->iVideoStreamsPerChannel;
+	iVideoRekeySequence                = Meta::mp->iVideoRekeySequence;
 	broadcastListenerVolumeAdjustments = Meta::mp->broadcastListenerVolumeAdjustments;
 	m_suggestVersion                   = Meta::mp->m_suggestVersion;
 	m_suggestPositional                = Meta::mp->suggestPositional;
@@ -1685,6 +1686,8 @@ void Server::relayVideo(ServerUser *sender, const Mumble::Protocol::byte *datagr
 
 void Server::sendVideoPlaintext(ServerUser *recipient, const std::vector< Mumble::Protocol::byte > &plaintext,
 								std::vector< Mumble::Protocol::byte > &outgoing) {
+	bool renew = false;
+
 	{
 		QMutexLocker l(&recipient->qmCrypt);
 
@@ -1692,6 +1695,18 @@ void Server::sendVideoPlaintext(ServerUser *recipient, const std::vector< Mumble
 		if (!recipient->videoCrypt.isValid() || !recipient->videoCrypt.encrypt(plaintext, outgoing)) {
 			return;
 		}
+
+		// The sequence is the nonce, so it stops rather than wraps, and once it had stopped this user received
+		// no video until they reconnected. A sharer they watch could get there in hours by streaming tiny
+		// datagrams at the bandwidth limit. So well before the end the user is given fresh keys, which start
+		// the sequence again - asked for once, on the main thread, which owns the TCP connection they go over.
+		renew = recipient->videoCrypt.nextSequence() >= iVideoRekeySequence
+				&& !recipient->m_mediaKeyRenewalPending.exchange(true);
+	}
+
+	if (renew) {
+		const unsigned int session = recipient->uiSession;
+		QCoreApplication::instance()->postEvent(this, new ExecEvent([this, session]() { renewMediaKeys(session); }));
 	}
 
 #ifdef Q_OS_LINUX
@@ -2875,6 +2890,43 @@ void Server::revalidateVideoSubscriptions() {
 	for (const VideoRouter::StreamKey &key : ended) {
 		forgetVideoStream(key.sender, key.streamID);
 	}
+}
+
+void Server::renewMediaKeys(unsigned int session) {
+	ServerUser *user = qhUsers.value(session);
+
+	if (!user || user->sState != ServerUser::Authenticated) {
+		return;
+	}
+
+	{
+		QMutexLocker l(&user->qmCrypt);
+
+		user->m_mediaKeyRenewalPending = false;
+
+		// Checked again: by now the session may belong to someone who connected since, with a sequence of their
+		// own that is nowhere near the end.
+		if (user->videoCrypt.isValid() && user->videoCrypt.nextSequence() < iVideoRekeySequence) {
+			return;
+		}
+
+		// As at connection time (msgAuthenticate). Datagrams already on their way under the old keys, in either
+		// direction, fail to decrypt and are lost - a moment's gap, once in billions of datagrams.
+		user->csCrypt->genKey();
+
+		if (!user->videoCrypt.deriveFromSessionKey(user->csCrypt->getRawKey(), true)) {
+			log(user, "Could not derive the video key from the renewed session key; video will not work for this "
+					  "user");
+		}
+
+		MumbleProto::CryptSetup mpcrypt;
+		mpcrypt.set_key(user->csCrypt->getRawKey());
+		mpcrypt.set_server_nonce(user->csCrypt->getEncryptIV());
+		mpcrypt.set_client_nonce(user->csCrypt->getDecryptIV());
+		sendMessage(user, mpcrypt);
+	}
+
+	log(user, "Renewed the encryption keys before the video sequence ran out");
 }
 
 void Server::forgetVideoStream(unsigned int senderSession, unsigned int streamID) {

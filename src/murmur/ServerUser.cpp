@@ -18,7 +18,8 @@
 ServerUser::ServerUser(Server *p, QSslSocket *socket)
 	: Connection(p, socket), ServerUserInfo(), s(nullptr), leakyBucket(p->iMessageLimit, p->iMessageBurst),
 	  m_pluginMessageBucket(p->iPluginMessageLimit, p->iPluginMessageBurst),
-	  m_videoControlBucket(p->iVideoMessageLimit, p->iVideoMessageBurst) {
+	  m_videoControlBucket(p->iVideoMessageLimit, p->iVideoMessageBurst),
+	  m_videoStartBucket(VIDEO_STARTS_PER_SECOND, VIDEO_START_BURST), m_videoDenialLogBucket(1, 3) {
 	sState       = ServerUser::Connected;
 	m_clientType = ClientType::REGULAR;
 	sUdpSocket   = INVALID_SOCKET;

@@ -53,6 +53,8 @@ private slots:
 	void keyframeRequestsAreLimitedPerStream();
 	void keyframeRequestsNeedASubscription();
 	void keyframeRequestSlotEndsWithTheStream();
+	void anUnsubscribeIsAcceptedForAnyStream();
+	void feedbackTimesEndWithTheStream();
 };
 
 #define ROUTER(perms)                                                                                 \
@@ -470,6 +472,56 @@ void TestVideoRouter::keyframeRequestSlotEndsWithTheStream() {
 	QVERIFY(router.announceStream(1, 0, true));
 	QVERIFY(router.subscribe(2, 1, 0, true));
 	QVERIFY(router.admitKeyframeRequest(2, 1, 0, 1));
+}
+
+void TestVideoRouter::anUnsubscribeIsAcceptedForAnyStream() {
+	FakePermissions perms;
+	perms.mayShare.insert(1);
+
+	ROUTER(perms);
+	QVERIFY(router.announceStream(1, 0, true));
+
+	// User 9 may not watch user 1. Withdrawing from a stream user 1 has, from one they do not have and from a
+	// user who has none must all get the same answer. When only the first was accepted, the answer told anyone
+	// which streams a user was sharing, in channels they could not enter.
+	QVERIFY(router.subscribe(9, 1, 0, false));
+	QVERIFY(router.subscribe(9, 1, 77, false));
+	QVERIFY(router.subscribe(9, 5, 0, false));
+
+	// And nothing was made on the way.
+	QCOMPARE(router.streamCount(), static_cast< std::size_t >(1));
+	QCOMPARE(router.subscriptionCount(), static_cast< std::size_t >(0));
+	QVERIFY(!router.hasStream(1, 77));
+}
+
+void TestVideoRouter::feedbackTimesEndWithTheStream() {
+	FakePermissions perms;
+	perms.mayShare.insert(1);
+	perms.mayWatch.insert({ 2, 1 });
+
+	ROUTER(perms);
+	QVERIFY(router.announceStream(1, 0, true));
+	QVERIFY(router.subscribe(2, 1, 0, true));
+
+	QVERIFY(router.admitFeedbackRelay(2, 1, 0, 1000));
+	QVERIFY(!router.admitFeedbackRelay(2, 1, 0, 1100));
+
+	// Ended and started again under the same id is a new stream, and its first report goes through. The old
+	// stream's time used to stay until one of the two users left the server, one for each viewer of each
+	// stream, so a sharer who kept restarting left a trail of them.
+	QVERIFY(router.announceStream(1, 0, false));
+	QVERIFY(router.announceStream(1, 0, true));
+	QVERIFY(router.subscribe(2, 1, 0, true));
+	QVERIFY(router.admitFeedbackRelay(2, 1, 0, 1200));
+	QVERIFY(!router.admitFeedbackRelay(2, 1, 0, 1300));
+
+	// The same when the stream ends because the sender lost the right to share.
+	perms.mayShare.clear();
+	router.revalidate();
+	perms.mayShare.insert(1);
+	QVERIFY(router.announceStream(1, 0, true));
+	QVERIFY(router.subscribe(2, 1, 0, true));
+	QVERIFY(router.admitFeedbackRelay(2, 1, 0, 1400));
 }
 
 QTEST_MAIN(TestVideoRouter)

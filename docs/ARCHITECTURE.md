@@ -151,7 +151,10 @@ packet never touches voice's crypt state. The key and the two nonce bases are de
 the voice session key under three distinct labels; each end takes the opposite nonce base, so the two
 directions agree without any exchange and never share one. The sequence number *is* the nonce, so it is
 implicitly authenticated; encryption **refuses rather than wrapping** at `0xFFFFFFFF`; and the replay
-window advances only after the tag verifies, so a forgery cannot punch a hole in it.
+window advances only after the tag verifies, so a forgery cannot punch a hole in it. So that a long watch
+never reaches the refusal, the server gives a viewer a fresh session key (a full `CryptSetup`, from which
+both ends derive the video state again, sequence from zero) once it has sent that viewer
+`videorekeysequence` packets, `0xF0000000` by default.
 
 **This is new cryptographic code and it has had no independent review.** Its own header says so.
 

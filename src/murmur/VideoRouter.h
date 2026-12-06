@@ -98,10 +98,12 @@ public:
 	/**
 	 * Adds or removes a subscription.
 	 *
-	 * @returns Whether the request was accepted. Refused if the stream does not exist, if the subscriber
-	 *   is not permitted to receive from that sender, or if the subscriber is already at its limit.
-	 *   Subscribing to a stream that does not exist is refused rather than remembered, so that a client
+	 * @returns Whether the request was accepted. A subscription is refused if the stream does not exist, if
+	 *   the subscriber is not permitted to receive from that sender, or if the subscriber is already at its
+	 *   limit. Subscribing to a stream that does not exist is refused rather than remembered, so that a client
 	 *   cannot pre-subscribe to a user who has not started sharing and receive it automatically later.
+	 *   Removing one is always accepted, whether or not the stream exists or the subscriber may see it, so
+	 *   that the answer says nothing about either.
 	 */
 	bool subscribe(std::uint32_t subscriber, std::uint32_t sender, std::uint32_t streamID, bool subscribing);
 
@@ -249,8 +251,17 @@ protected:
 	std::map< StreamKey, std::int64_t > m_lastKeyframeRequestMsec;
 
 	// When each (reporter, sender, stream) triple last had a feedback report relayed - see
-	// admitFeedbackRelay(). Pruned in removeUser() for a leaving reporter or sender.
+	// admitFeedbackRelay(). Forgotten with the stream (forgetStreamTimes()), and in removeUser() for a leaving
+	// reporter or sender.
 	std::map< std::tuple< std::uint32_t, std::uint32_t, std::uint32_t >, std::int64_t > m_lastFeedbackRelayMsec;
+
+private:
+	/// Removes @p key from @p subscriber's own list of subscriptions (the reverse index). The stream's list of
+	/// subscribers is the caller's to update.
+	void forgetSubscription(std::uint32_t subscriber, const StreamKey &key);
+
+	/// Forgets the timestamps kept for a stream that has ended: relayed, keyframe request and feedback.
+	void forgetStreamTimes(const StreamKey &key);
 };
 
 #endif // MUMBLE_MURMUR_VIDEOROUTER_H_

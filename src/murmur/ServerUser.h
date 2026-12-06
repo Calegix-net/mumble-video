@@ -152,6 +152,21 @@ public:
 	LeakyBucket m_pluginMessageBucket;
 	/// Video share-state and subscribe/keyframe messages - see Meta::iVideoMessageLimit.
 	LeakyBucket m_videoControlBucket;
+	/// Genuine stream starts: a stream id this user has not got announced. Kept apart from
+	/// m_videoControlBucket, which a heavy watcher's subscribe and keyframe traffic spends, so that watching
+	/// can never stop someone sharing. See Server::msgVideoState.
+	LeakyBucket m_videoStartBucket;
+	/// How many starts may come at once, and how many a second after that. Far more than anyone toggling a
+	/// camera or a screen share needs; a reconnect re-announces at most VideoRouter::MAX_STREAMS_PER_SENDER.
+	static constexpr unsigned int VIDEO_START_BURST       = 16;
+	static constexpr unsigned int VIDEO_STARTS_PER_SECOND = 2;
+	/// Video permission denials written to the log. Every denial is still answered; only the log line is
+	/// rationed, because for video a client can earn one with every message. See Server::denyVideoPermission.
+	LeakyBucket m_videoDenialLogBucket;
+	/// Set by the UDP thread once this user's outgoing video sequence passes Server::iVideoRekeySequence, and
+	/// cleared on the main thread once fresh keys are sent, so that the renewal is asked for once rather than
+	/// on every datagram until it happens. See Server::renewMediaKeys.
+	std::atomic< bool > m_mediaKeyRenewalPending{ false };
 
 	int iLastPermissionCheck;
 	QMap< int, unsigned int > qmPermissionSent;

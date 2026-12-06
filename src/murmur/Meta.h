@@ -122,6 +122,11 @@ public:
 	/// Advertised as ServerConfig.max_video_streams_per_channel: how many users may share video in one
 	/// channel at once. 0 means no limit.
 	unsigned int iVideoStreamsPerChannel;
+	/// When the sequence of the video datagrams sent to a user reaches this, the server gives that user fresh
+	/// encryption keys (Server::renewMediaKeys). The sequence is the nonce, so it may not wrap, and a client
+	/// whose sequence ran out received no more video until it reconnected. The default leaves about 268
+	/// million datagrams in hand; a lower value is for tests.
+	unsigned int iVideoRekeySequence;
 
 	bool broadcastListenerVolumeAdjustments;
 

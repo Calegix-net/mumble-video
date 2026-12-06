@@ -160,6 +160,8 @@ public:
 	unsigned int iVideoMessageBurst;
 	unsigned int iVideoBandwidth;
 	unsigned int iVideoStreamsPerChannel;
+	/// See Meta::iVideoRekeySequence.
+	unsigned int iVideoRekeySequence;
 
 	bool broadcastListenerVolumeAdjustments;
 
@@ -302,6 +304,13 @@ public:
 	/// tells everyone who could see it. The caller holds qrwlVoiceThread for writing and has ended the stream
 	/// in m_videoRouter.
 	void forgetVideoStream(unsigned int senderSession, unsigned int streamID);
+	/// Answers a video permission denial, and logs it unless this user has had several logged just now. See
+	/// the definition for why video denials are not logged with PERM_DENIED.
+	void denyVideoPermission(ServerUser *user, Channel *channel, ChanACL::Perm permission);
+	/// Gives a user fresh encryption keys, for voice and video both, by sending a full CryptSetup as at
+	/// connection time. Asked for by sendVideoPlaintext() when the sequence of the video datagrams sent to the
+	/// user nears its end. Main thread only.
+	void renewMediaKeys(unsigned int session);
 	MumbleUDP::VideoNack m_relayedNack;
 	struct NackBudget {
 		quint64 windowStartMsec = 0;

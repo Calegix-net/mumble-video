@@ -21,6 +21,7 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <optional>
@@ -120,6 +121,7 @@ MetaParams::MetaParams() {
 
 	iVideoBandwidth         = 20000000;
 	iVideoStreamsPerChannel = 0;
+	iVideoRekeySequence     = 0xF0000000u;
 
 	broadcastListenerVolumeAdjustments = false;
 
@@ -393,6 +395,10 @@ void MetaParams::read(QString fname) {
 	// changes nothing for it while still telling every client a number.
 	iVideoBandwidth         = typeCheckedFromSettings< unsigned int >("videobandwidth", 20000000);
 	iVideoStreamsPerChannel = typeCheckedFromSettings< unsigned int >("videostreamsperchannel", 0);
+	// Kept well clear of both ends: renewing on every few datagrams would be a renewal storm, and too near the
+	// last sequence would leave no room for the datagrams sent while the new keys are on their way.
+	iVideoRekeySequence = std::clamp(typeCheckedFromSettings< unsigned int >("videorekeysequence", 0xF0000000u),
+									 64u, 0xFF000000u);
 
 	broadcastListenerVolumeAdjustments = typeCheckedFromSettings("broadcastlistenervolumeadjustments", false);
 

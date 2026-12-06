@@ -23,11 +23,16 @@
 #include "VideoTransport.h"
 #include "crypto/CryptStateOCB2.h"
 
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QObject>
 #include <QProcess>
+#include <QScopeGuard>
+#include <QStringList>
 #include <QTcpServer>
 #include <QTemporaryDir>
+#include <QTextStream>
 #include <QThread>
 #include <QtNetwork/QSslSocket>
 #include <QtNetwork/QUdpSocket>
@@ -87,13 +92,17 @@ struct TestClient {
 	}
 
 	/// Reads until a message of the wanted type arrives, handling the ones that set up crypto on the way.
-	/// pollMilliseconds is how long each read waits for data; 0 makes a short call return at once.
-	bool waitFor(TCPMessageType want, QByteArray &out, int milliseconds = 5000, int pollMilliseconds = 200) {
+	/// pollMilliseconds is how long each read waits for data; 0 makes a short call return at once. The types of
+	/// the messages read past on the way go into @p passed, if given.
+	bool waitFor(TCPMessageType want, QByteArray &out, int milliseconds = 5000, int pollMilliseconds = 200,
+				 std::vector< TCPMessageType > *passed = nullptr) {
 		QElapsedTimer timer;
 		timer.start();
 
-		while (timer.elapsed() < milliseconds) {
-			if (tcp.waitForReadyRead(pollMilliseconds)) {
+		for (;;) {
+			// What has arrived already is read before waiting for more. Waiting first cost a whole poll for every
+			// message of a burst that was in long before, so a test reading one saw a tenth of it a second.
+			if (tcp.bytesAvailable() > 0) {
 				rx.append(tcp.readAll());
 			}
 
@@ -128,10 +137,20 @@ struct TestClient {
 
 					return true;
 				}
+
+				if (passed) {
+					passed->push_back(static_cast< TCPMessageType >(type));
+				}
+			}
+
+			if (timer.elapsed() >= milliseconds) {
+				return false;
+			}
+
+			if (tcp.waitForReadyRead(pollMilliseconds)) {
+				rx.append(tcp.readAll());
 			}
 		}
-
-		return false;
 	}
 
 	bool connectAndAuthenticate(const char *username, quint16 serverPort, const char *password = nullptr) {
@@ -189,6 +208,37 @@ struct TestClient {
 		}
 
 		return 0;
+	}
+
+	/// Creates a channel as createChannel() does, denies everyone @p permissions in it (ChanACL bits, as on the
+	/// wire) and waits until the server has made the change. Returns the channel's ID, or 0 if a step failed.
+	unsigned int createChannelDenying(const std::string &name, std::uint32_t permissions) {
+		const unsigned int channelID = createChannel(name);
+
+		if (channelID == 0) {
+			return 0;
+		}
+
+		MumbleProto::ACL acl;
+		acl.set_channel_id(channelID);
+		acl.set_inherit_acls(true);
+		MumbleProto::ACL_ChanACL *deny = acl.add_acls();
+		deny->set_apply_here(true);
+		deny->set_apply_subs(true);
+		deny->set_inherited(false);
+		deny->set_group("all");
+		deny->set_deny(permissions);
+		sendTcp(acl, TCPMessageType::ACL);
+
+		// The server takes one connection's messages in order, so the answer to this means the change is made.
+		MumbleProto::ACL query;
+		query.set_channel_id(channelID);
+		query.set_query(true);
+		sendTcp(query, TCPMessageType::ACL);
+
+		QByteArray body;
+
+		return waitFor(TCPMessageType::ACL, body) ? channelID : 0;
 	}
 
 	/// Moves this client into a channel, and waits until the server says it has.
@@ -491,13 +541,22 @@ private slots:
 	void aSharerWhoDisconnectsMidStreamIsForgotten();
 	void aRetransmissionRequestNamesEachFragmentOnce();
 	void aSharerWhoMayNoLongerShareIsForgotten();
+	void aSharerCannotStartStreamsWithoutLimit();
+	void videoDenialsAreLoggedSparingly();
+	void anUnsubscribeSaysNothingAboutAStream();
+	void aViewerGetsFreshKeysBeforeItsVideoSequenceRunsOut();
 
 private:
 	QTemporaryDir m_dir;
 	QProcess m_server;
 	quint16 m_port = 0;
 
-	bool startServer();
+	/// Starts a server in @p name, a directory of its own under m_dir (m_dir itself if empty), configured as
+	/// every test's server is and then by @p extraIni, and waits until it accepts connections.
+	bool startServer(QProcess &process, quint16 &port, const QString &name, const QString &extraIni);
+	static void stopServer(QProcess &process);
+	/// How many lines of the main server's log contain all of @p needles; -1 if it cannot be read.
+	int serverLogLines(const QStringList &needles) const;
 };
 
 void TestVideoCall::aDeniedSubscriptionGetsAnExplicitReply() {
@@ -519,7 +578,7 @@ void TestVideoCall::aDeniedSubscriptionGetsAnExplicitReply() {
 	QVERIFY(!reply.request_keyframe());
 }
 
-bool TestVideoCall::startServer() {
+bool TestVideoCall::startServer(QProcess &process, quint16 &port, const QString &name, const QString &extraIni) {
 	// A port the kernel just told us was free, so parallel test runs do not collide.
 	{
 		QTcpServer probe;
@@ -528,10 +587,16 @@ bool TestVideoCall::startServer() {
 			return false;
 		}
 
-		m_port = probe.serverPort();
+		port = probe.serverPort();
 	}
 
-	const QString ini = m_dir.filePath(QStringLiteral("mumble-server.ini"));
+	const QString dir = name.isEmpty() ? m_dir.path() : m_dir.filePath(name);
+
+	if (!QDir().mkpath(dir)) {
+		return false;
+	}
+
+	const QString ini = QDir(dir).filePath(QStringLiteral("mumble-server.ini"));
 
 	QFile file(ini);
 
@@ -540,10 +605,9 @@ bool TestVideoCall::startServer() {
 	}
 
 	QTextStream out(&file);
-	out << "database=" << m_dir.filePath(QStringLiteral("server.sqlite")) << "\n";
-	out << "logfile=" << m_dir.filePath(QStringLiteral("server.log")) << "\n";
+	out << "database=" << QDir(dir).filePath(QStringLiteral("server.sqlite")) << "\n";
 	out << "host=127.0.0.1\n";
-	out << "port=" << m_port << "\n";
+	out << "port=" << port << "\n";
 	out << "users=10\n";
 	out << "timeout=120\n";
 	// Every test connects from loopback; this is intentional churn, not a password attack.
@@ -555,6 +619,7 @@ bool TestVideoCall::startServer() {
 	// Nothing here should reach the network or a real registry.
 	out << "registername=\n";
 	out << "registerurl=\n";
+	out << extraIni;
 	file.close();
 
 	// The default server and its SuperUser account come into being here, with a password a test can log in with.
@@ -568,12 +633,17 @@ bool TestVideoCall::startServer() {
 		return false;
 	}
 
-	m_server.setProgram(QStringLiteral(MUMBLE_SERVER_BINARY));
-	m_server.setArguments({ QStringLiteral("--foreground"), QStringLiteral("-i"), ini });
-	m_server.setWorkingDirectory(m_dir.path());
-	m_server.start();
+	// In the foreground the server writes its log to standard error and ignores a logfile setting, so its log is
+	// what it prints. That goes to server.log in its directory, where a test can read it, rather than into a
+	// pipe nobody reads.
+	process.setProgram(QStringLiteral(MUMBLE_SERVER_BINARY));
+	process.setArguments({ QStringLiteral("--foreground"), QStringLiteral("-i"), ini });
+	process.setWorkingDirectory(dir);
+	process.setProcessChannelMode(QProcess::MergedChannels);
+	process.setStandardOutputFile(QDir(dir).filePath(QStringLiteral("server.log")), QIODevice::Append);
+	process.start();
 
-	if (!m_server.waitForStarted(10000)) {
+	if (!process.waitForStarted(10000)) {
 		return false;
 	}
 
@@ -582,13 +652,13 @@ bool TestVideoCall::startServer() {
 	timer.start();
 
 	while (timer.elapsed() < 30000) {
-		if (m_server.state() != QProcess::Running) {
+		if (process.state() != QProcess::Running) {
 			return false;
 		}
 
 		QSslSocket probe;
 		probe.setPeerVerifyMode(QSslSocket::VerifyNone);
-		probe.connectToHostEncrypted(QStringLiteral("127.0.0.1"), m_port);
+		probe.connectToHostEncrypted(QStringLiteral("127.0.0.1"), port);
 
 		if (probe.waitForEncrypted(1000)) {
 			probe.abort();
@@ -600,6 +670,38 @@ bool TestVideoCall::startServer() {
 	}
 
 	return false;
+}
+
+void TestVideoCall::stopServer(QProcess &process) {
+	if (process.state() != QProcess::NotRunning) {
+		process.terminate();
+
+		if (!process.waitForFinished(5000)) {
+			process.kill();
+			process.waitForFinished(5000);
+		}
+	}
+}
+
+int TestVideoCall::serverLogLines(const QStringList &needles) const {
+	QFile file(m_dir.filePath(QStringLiteral("server.log")));
+
+	if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+		return -1;
+	}
+
+	int count = 0;
+
+	while (!file.atEnd()) {
+		const QString line = QString::fromUtf8(file.readLine());
+
+		if (std::all_of(needles.begin(), needles.end(),
+						[&line](const QString &needle) { return line.contains(needle); })) {
+			count++;
+		}
+	}
+
+	return count;
 }
 
 void TestVideoCall::recoveryRequestsDoNotKeepASilentStreamAlive() {
@@ -641,18 +743,11 @@ void TestVideoCall::initTestCase() {
 		QSKIP("mumble-server was not built");
 	}
 
-	QVERIFY2(startServer(), "the server did not come up; see the log in the temporary directory");
+	QVERIFY2(startServer(m_server, m_port, QString(), QString()), "the server did not come up");
 }
 
 void TestVideoCall::cleanupTestCase() {
-	if (m_server.state() != QProcess::NotRunning) {
-		m_server.terminate();
-
-		if (!m_server.waitForFinished(5000)) {
-			m_server.kill();
-			m_server.waitForFinished(5000);
-		}
-	}
+	stopServer(m_server);
 }
 
 void TestVideoCall::aVideoCallWorksEndToEnd() {
@@ -1548,29 +1643,9 @@ void TestVideoCall::aSharerWhoMayNoLongerShareIsForgotten() {
 	TestClient admin;
 	QVERIFY2(admin.connectAndAuthenticate("SuperUser", m_port, SUPERUSER_PASSWORD), "SuperUser could not log in");
 
-	const unsigned int noVideo = admin.createChannel("no-video");
-	QVERIFY2(noVideo != 0, "the channel was not created");
-
 	// Nobody may share video in it.
-	MumbleProto::ACL acl;
-	acl.set_channel_id(noVideo);
-	acl.set_inherit_acls(true);
-	MumbleProto::ACL_ChanACL *deny = acl.add_acls();
-	deny->set_apply_here(true);
-	deny->set_apply_subs(true);
-	deny->set_inherited(false);
-	deny->set_group("all");
-	deny->set_deny(ACL_SHARE_VIDEO);
-	admin.sendTcp(acl, TCPMessageType::ACL);
-
-	// The server takes one connection's messages in order, so the answer to this means the change is made.
-	MumbleProto::ACL query;
-	query.set_channel_id(noVideo);
-	query.set_query(true);
-	admin.sendTcp(query, TCPMessageType::ACL);
-
-	QByteArray body;
-	QVERIFY2(admin.waitFor(TCPMessageType::ACL, body), "the ACL was not set");
+	const unsigned int noVideo = admin.createChannelDenying("no-video", ACL_SHARE_VIDEO);
+	QVERIFY2(noVideo != 0, "the channel was not created, or its ACL not set");
 
 	TestClient alice;
 	TestClient bob;
@@ -1620,6 +1695,322 @@ void TestVideoCall::aSharerWhoMayNoLongerShareIsForgotten() {
 
 	const std::set< unsigned int > erinSees = erin.liveStreamsOf(alice.session, {}, 1500);
 	QVERIFY2(erinSees == (std::set< unsigned int >{ 3, 4 }), "a newcomer was told of streams that had ended");
+}
+
+void TestVideoCall::aSharerCannotStartStreamsWithoutLimit() {
+	// Every start of a stream, and the end that follows it, goes to everyone who may see the sharer while the
+	// server holds the lock voice is relayed under, so a client cycling stream ids as fast as it could send them
+	// stuttered voice for the whole server. Starts are limited now: a burst far beyond what toggling a share
+	// needs (aRapidlyToggledShareStillReachesViewers), then two a second, and the sharer is told when one is
+	// refused.
+	TestClient mallory;
+	TestClient bob;
+	QVERIFY(mallory.connectAndAuthenticate("mallory-cycling", m_port));
+	QVERIFY(bob.connectAndAuthenticate("bob-cycled-at", m_port));
+
+	const auto start = [&mallory](std::uint32_t streamID, bool thenEnd) {
+		MumbleProto::VideoState on;
+		on.set_stream_id(streamID);
+		on.set_active(true);
+		on.set_codec(MumbleProto::VideoState_Codec_VP8);
+		on.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+		mallory.sendTcp(on, TCPMessageType::VideoState);
+
+		if (thenEnd) {
+			MumbleProto::VideoState off;
+			off.set_stream_id(streamID);
+			off.set_active(false);
+			mallory.sendTcp(off, TCPMessageType::VideoState);
+		}
+	};
+
+	// The stream ids bob is told have started, within @p milliseconds.
+	const auto startsSeen = [&bob, &mallory](int milliseconds) {
+		std::set< unsigned int > started;
+
+		QElapsedTimer timer;
+		timer.start();
+
+		QByteArray body;
+		while (timer.elapsed() < milliseconds
+			   && bob.waitFor(TCPMessageType::VideoState, body, milliseconds - static_cast< int >(timer.elapsed()), 100)) {
+			MumbleProto::VideoState state;
+			if (state.ParseFromArray(body.constData(), static_cast< int >(body.size()))
+				&& state.session() == mallory.session && state.active()) {
+				started.insert(state.stream_id());
+			}
+		}
+
+		return started;
+	};
+
+	for (std::uint32_t id = 5000; id < 5060; ++id) {
+		start(id, true);
+	}
+
+	const std::set< unsigned int > started = startsSeen(2000);
+
+	// Every start mallory was refused, she was told about.
+	int refused = 0;
+	QString otherDenial;
+	QByteArray body;
+	while (mallory.waitFor(TCPMessageType::PermissionDenied, body, 500)) {
+		MumbleProto::PermissionDenied denial;
+		if (!denial.ParseFromArray(body.constData(), static_cast< int >(body.size()))) {
+			continue;
+		}
+
+		if (denial.type() == MumbleProto::PermissionDenied_DenyType_Text
+			&& QString::fromStdString(denial.reason()).contains(QLatin1String("too many times"))) {
+			refused++;
+		} else {
+			otherDenial = QStringLiteral("type %1: %2").arg(denial.type()).arg(QString::fromStdString(denial.reason()));
+		}
+	}
+
+	QVERIFY2(started.size() >= 16 && started.size() <= 22 && otherDenial.isEmpty()
+				 && started.size() + static_cast< std::size_t >(refused) == 60,
+			 qPrintable(QStringLiteral("bob was told of %1 of 60 starts, mallory of %2 refused; other denial: %3")
+							.arg(started.size())
+							.arg(refused)
+							.arg(otherDenial)));
+
+	// A rate, not a fuse: two seconds on, a start goes through again.
+	start(5100, false);
+	QVERIFY2(startsSeen(2000).count(5100) == 1, "a start after a pause was refused");
+}
+
+void TestVideoCall::videoDenialsAreLoggedSparingly() {
+	// Each video denial was also a line in the server's log, so a client announcing streams where it may not
+	// share wrote to the log as fast as it could send. The denials are still answered every time; the log line
+	// is written about once a second per user.
+	TestClient admin;
+	QVERIFY2(admin.connectAndAuthenticate("SuperUser", m_port, SUPERUSER_PASSWORD), "SuperUser could not log in");
+
+	const unsigned int noVideo = admin.createChannelDenying("quiet-no-video", ACL_SHARE_VIDEO);
+	QVERIFY2(noVideo != 0, "the channel was not created, or its ACL not set");
+
+	TestClient mallory;
+	QVERIFY(mallory.connectAndAuthenticate("mallory-denied", m_port));
+	QVERIFY(mallory.moveTo(noVideo));
+
+	for (std::uint32_t id = 0; id < 30; ++id) {
+		MumbleProto::VideoState state;
+		state.set_stream_id(id);
+		state.set_active(true);
+		state.set_codec(MumbleProto::VideoState_Codec_VP8);
+		state.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+		mallory.sendTcp(state, TCPMessageType::VideoState);
+	}
+
+	int denials = 0;
+	QByteArray body;
+	while (mallory.waitFor(TCPMessageType::PermissionDenied, body, 1500)) {
+		MumbleProto::PermissionDenied denial;
+		if (denial.ParseFromArray(body.constData(), static_cast< int >(body.size()))
+			&& denial.type() == MumbleProto::PermissionDenied_DenyType_Permission) {
+			denials++;
+		}
+	}
+
+	// Every start that got past the limit on starts (aSharerCannotStartStreamsWithoutLimit) was answered.
+	QVERIFY2(denials >= 16, qPrintable(QStringLiteral("only %1 denials came back").arg(denials)));
+
+	const int logged = serverLogLines({ QStringLiteral("mallory-denied"), QStringLiteral("not allowed to") });
+	QVERIFY2(logged >= 1 && logged <= 5,
+			 qPrintable(QStringLiteral("%1 lines in the log for %2 denials").arg(logged).arg(denials)));
+}
+
+void TestVideoCall::anUnsubscribeSaysNothingAboutAStream() {
+	// An unsubscribe was answered before any permission check: accepted for a stream that existed, and refused
+	// with a denial for one that did not. So anyone could learn whether a user was sharing, and on which stream
+	// ids, from a channel they could not see into.
+	TestClient admin;
+	QVERIFY2(admin.connectAndAuthenticate("SuperUser", m_port, SUPERUSER_PASSWORD), "SuperUser could not log in");
+
+	const unsigned int elsewhere = admin.createChannel("elsewhere-room");
+	QVERIFY2(elsewhere != 0, "the channel was not created");
+
+	TestClient alice;
+	TestClient mallory;
+	QVERIFY(alice.connectAndAuthenticate("alice-elsewhere", m_port));
+	QVERIFY(mallory.connectAndAuthenticate("mallory-asking", m_port));
+	QVERIFY(alice.moveTo(elsewhere));
+
+	MumbleProto::VideoState announcement;
+	announcement.set_stream_id(61);
+	announcement.set_active(true);
+	announcement.set_codec(MumbleProto::VideoState_Codec_VP8);
+	announcement.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+	alice.sendTcp(announcement, TCPMessageType::VideoState);
+
+	// The server takes one connection's messages in order, so the answer to this means the stream is announced.
+	MumbleProto::Ping ping;
+	ping.set_timestamp(1);
+	alice.sendTcp(ping, TCPMessageType::Ping);
+
+	QByteArray body;
+	QVERIFY(alice.waitFor(TCPMessageType::Ping, body));
+
+	// Mallory, in Root, may not watch alice. Her live stream 61 and stream 62, which she does not have, must get
+	// the same answer.
+	for (const std::uint32_t streamID : { 61u, 62u }) {
+		MumbleProto::VideoSubscribe unsubscribe;
+		unsubscribe.set_session(alice.session);
+		unsubscribe.set_stream_id(streamID);
+		unsubscribe.set_subscribe(false);
+		mallory.sendTcp(unsubscribe, TCPMessageType::VideoSubscribe);
+
+		std::vector< TCPMessageType > before;
+		QVERIFY2(mallory.waitFor(TCPMessageType::VideoSubscribe, body, 5000, 200, &before),
+				 "the unsubscribe was not answered");
+
+		MumbleProto::VideoSubscribe reply;
+		QVERIFY(reply.ParseFromArray(body.constData(), static_cast< int >(body.size())));
+		QCOMPARE(reply.session(), alice.session);
+		QCOMPARE(reply.stream_id(), streamID);
+		QVERIFY(!reply.subscribe());
+
+		QVERIFY2(std::find(before.begin(), before.end(), TCPMessageType::PermissionDenied) == before.end(),
+				 qPrintable(QStringLiteral("withdrawing from stream %1 was answered with a denial").arg(streamID)));
+	}
+}
+
+void TestVideoCall::aViewerGetsFreshKeysBeforeItsVideoSequenceRunsOut() {
+	// Every datagram the server sends a viewer takes the next number of a 32-bit sequence, and the encryption
+	// will not use a number twice, so at the end of it the viewer's video stopped until they reconnected. A
+	// viewer sent a flood of video got there in hours. The server now gives the viewer new keys before the end.
+	// This server does it after 200 datagrams, so that a test can see it.
+	QProcess server;
+	quint16 port = 0;
+	const auto stop = qScopeGuard([&server] { stopServer(server); });
+	QVERIFY2(startServer(server, port, QStringLiteral("rekey"), QStringLiteral("videorekeysequence=200\n")),
+			 "the second server did not come up");
+
+	TestClient alice;
+	TestClient bob;
+	QVERIFY(alice.connectAndAuthenticate("alice-rekey", port));
+	QVERIFY(bob.connectAndAuthenticate("bob-rekey", port));
+
+	alice.establishUdpPath();
+	bob.establishUdpPath();
+	QThread::msleep(300);
+
+	MumbleProto::VideoState announcement;
+	announcement.set_stream_id(0);
+	announcement.set_active(true);
+	announcement.set_codec(MumbleProto::VideoState_Codec_VP8);
+	announcement.set_source_kind(MumbleProto::VideoState_SourceKind_Camera);
+	alice.sendTcp(announcement, TCPMessageType::VideoState);
+
+	QByteArray body;
+	QVERIFY2(bob.waitFor(TCPMessageType::VideoState, body), "the announcement was not relayed");
+
+	MumbleProto::VideoSubscribe subscribe;
+	subscribe.set_session(alice.session);
+	subscribe.set_stream_id(0);
+	subscribe.set_subscribe(true);
+	bob.sendTcp(subscribe, TCPMessageType::VideoSubscribe);
+	QVERIFY2(bob.waitFor(TCPMessageType::VideoSubscribe, body), "the subscription was not confirmed");
+
+	// One fragment per unit, so one datagram to bob each. Not zeros: see aRetransmissionRequestNamesEachFragmentOnce.
+	const std::vector< byte > payload(100, 0x5A);
+	std::uint64_t frame = 1;
+
+	const auto sendUnits = [&](int count) {
+		for (int i = 0; i < count; ++i, ++frame) {
+			VideoUnitHeader header;
+			header.streamID    = 0;
+			header.frameNumber = frame;
+			header.unitID      = 0;
+			header.isKeyframe  = true;
+			header.isFrameEnd  = true;
+
+			VideoFragmenter fragmenter;
+			std::vector< byte > datagram;
+
+			if (!fragmenter.fragment(header, payload) || fragmenter.packets().size() != 1
+				|| !alice.video.encrypt(fragmenter.packets().front(), datagram)) {
+				return false;
+			}
+
+			alice.udp.writeDatagram(reinterpret_cast< const char * >(datagram.data()),
+									static_cast< qint64 >(datagram.size()), QHostAddress::LocalHost, port);
+
+			// Paced, so that loopback drops nothing.
+			QThread::msleep(1);
+		}
+
+		return true;
+	};
+
+	// How many of the video datagrams reaching bob within @p milliseconds he can decrypt with the keys he has.
+	const auto readable = [&bob](int milliseconds) {
+		int count = 0;
+
+		QElapsedTimer timer;
+		timer.start();
+
+		while (timer.elapsed() < milliseconds) {
+			if (!bob.udp.waitForReadyRead(100)) {
+				continue;
+			}
+
+			while (bob.udp.hasPendingDatagrams()) {
+				std::vector< byte > buffer(MAX_MEDIA_DATAGRAM_SIZE);
+
+				const qint64 read =
+					bob.udp.readDatagram(reinterpret_cast< char * >(buffer.data()), static_cast< qint64 >(buffer.size()));
+
+				if (read <= 0) {
+					continue;
+				}
+
+				buffer.resize(static_cast< std::size_t >(read));
+
+				std::vector< byte > plaintext;
+				if (buffer[0] == MEDIA_CHANNEL_VIDEO && bob.video.decrypt(buffer, plaintext) == VideoCryptState::Result::Ok) {
+					count++;
+				}
+			}
+		}
+
+		return count;
+	};
+
+	QVERIFY(sendUnits(150));
+	const int before = readable(1000);
+	QVERIFY2(before >= 140, qPrintable(QStringLiteral("bob could read %1 of the first 150 units").arg(before)));
+
+	// Past 200: bob is given new keys. What the server sent him after the change and before he has them does not
+	// decrypt, as with any key change.
+	QVERIFY(sendUnits(100));
+	readable(500);
+
+	QVERIFY2(bob.waitFor(TCPMessageType::CryptSetup, body), "bob was not given new keys");
+
+	MumbleProto::CryptSetup setup;
+	QVERIFY(setup.ParseFromArray(body.constData(), static_cast< int >(body.size())));
+	QVERIFY(setup.has_key() && setup.has_client_nonce() && setup.has_server_nonce());
+
+	// With them, bob reads his video again.
+	QVERIFY(sendUnits(20));
+	const int after = readable(1000);
+	QVERIFY2(after >= 18, qPrintable(QStringLiteral("bob could read %1 of 20 units under the new keys").arg(after)));
+
+	// And what bob sends goes under the new keys too: a request for a lost fragment reaches alice.
+	MumbleUDP::VideoNack nack;
+	nack.set_sender_session(alice.session);
+	nack.set_stream_id(0);
+	MumbleUDP::VideoNack::Unit *unit = nack.add_units();
+	unit->set_frame_number(frame - 1);
+	unit->set_unit_id(0);
+	unit->add_missing_indices(3);
+	QVERIFY(bob.sendNack(nack));
+
+	const std::vector< MumbleUDP::VideoNack > forwarded = alice.drainNacks(1500);
+	QVERIFY2(forwarded.size() == 1, "bob's request under the new keys did not reach alice");
+	QCOMPARE(forwarded[0].requester_session(), bob.session);
 }
 
 QTEST_MAIN(TestVideoCall)
