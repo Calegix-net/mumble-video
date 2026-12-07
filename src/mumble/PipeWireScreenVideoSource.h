@@ -15,6 +15,7 @@
 #include <QtCore/QTimer>
 #include <QtGui/QImage>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -77,11 +78,21 @@ public:
 	/// per frame at 4 bytes a pixel.
 	static constexpr int MAX_DIMENSION = 8192;
 
+	/// PipeWire buffers asked of the compositor - see onStreamParamChanged().
+	static constexpr int CAPTURE_BUFFERS     = 3;
+	static constexpr int MIN_CAPTURE_BUFFERS = 2;
+	static constexpr int MAX_CAPTURE_BUFFERS = 4;
+
 	// Called from the PipeWire thread, by file-static trampolines in the .cpp - public because those
 	// are free functions, not members.
 	void onStreamParamChanged(std::uint32_t id, const struct spa_pod *param);
 	void onStreamProcess();
-	static QImage imageFromBuffer(const spa_buffer *buffer, QSize size, std::uint32_t format);
+	/// @param target A pooled image to write the frame into (see pooledFrame()), or null for a new one. It must
+	/// be the image's only reference, or writing it would copy it.
+	static QImage imageFromBuffer(const spa_buffer *buffer, QSize size, std::uint32_t format,
+								  QImage *target = nullptr);
+	/// A pool slot no other code still holds, sized for @p size, or null when all are in use.
+	QImage *pooledFrame(QSize size);
 	void onCoreDone(std::uint32_t id, int sequence);
 	void onCoreError(const char *message);
 	/// @param state A pw_stream_state, passed as int so this header needs no PipeWire types.
@@ -142,6 +153,9 @@ protected:
 	/// is live video, and a backlog would show the viewer the past rather than the present.
 	QMutex m_frameMutex;
 	QImage m_pendingFrame;
+	/// Frame images reused across frames, PipeWire thread only - see pooledFrame(). Four: one being written,
+	/// and one each that m_pendingFrame, the broadcaster and the encoder can still be holding.
+	std::array< QImage, 4 > m_framePool;
 	std::uint64_t m_pendingTimestampUsec = 0;
 	bool m_hasPendingFrame               = false;
 	bool m_deliveryQueued                = false;

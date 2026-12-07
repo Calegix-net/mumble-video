@@ -10,6 +10,8 @@
 #include <QProcess>
 #include <QSignalSpy>
 #include <QtTest>
+
+#include <vector>
 #include <climits>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
@@ -158,6 +160,50 @@ private slots:
 		chunk.offset = 28;
 		QCOMPARE(SourceProbe::imageFromBuffer(&buffer, QSize(2, 2), SPA_VIDEO_FORMAT_RGBA).pixel(0, 0),
 				 qRgb(10, 20, 30));
+	}
+	void framesReuseFreedPoolImages() {
+		unsigned char bytes[16] = {};
+		bytes[0]                = 1;
+		spa_chunk chunk{};
+		chunk.size   = 16;
+		chunk.stride = 8;
+		spa_data data{};
+		data.data    = bytes;
+		data.maxsize = 16;
+		data.chunk   = &chunk;
+		spa_buffer buffer{};
+		buffer.n_datas = 1;
+		buffer.datas   = &data;
+		SourceProbe source;
+		const QSize size(2, 2);
+
+		// Written in place: the frame shares the slot's pixels rather than being a copy of them.
+		QImage *slot = source.pooledFrame(size);
+		QVERIFY(slot);
+		const uchar *slotBits = slot->constBits();
+		QImage frame          = SourceProbe::imageFromBuffer(&buffer, size, SPA_VIDEO_FORMAT_BGRA, slot);
+		QCOMPARE(frame.constBits(), slotBits);
+		QCOMPARE(frame.format(), QImage::Format_RGB32);
+		QCOMPARE(frame.pixel(0, 0), qRgb(0, 0, 1));
+
+		// A slot still held downstream is never handed out again: writing it would change a frame
+		// something else is still reading.
+		QImage *second = source.pooledFrame(size);
+		QVERIFY(second);
+		QVERIFY(second != slot);
+
+		// Once released, the same memory comes back instead of a new allocation.
+		frame = QImage();
+		QCOMPARE(source.pooledFrame(size), slot);
+		QCOMPARE(slot->constBits(), slotBits);
+
+		// Every slot in use: no slot, and imageFromBuffer() makes its own image.
+		std::vector< QImage > held;
+		while (QImage *next = source.pooledFrame(size)) {
+			held.push_back(SourceProbe::imageFromBuffer(&buffer, size, SPA_VIDEO_FORMAT_BGRA, next));
+			QVERIFY(held.size() <= 4);
+		}
+		QVERIFY(!SourceProbe::imageFromBuffer(&buffer, size, SPA_VIDEO_FORMAT_BGRA).isNull());
 	}
 	void invalidBuffers() {
 		unsigned char bytes[16] = {};

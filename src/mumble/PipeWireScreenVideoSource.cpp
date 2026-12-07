@@ -344,6 +344,9 @@ void PipeWireScreenVideoSource::teardown() {
 
 	QMutexLocker lock(&m_frameMutex);
 	m_pendingFrame    = QImage();
+	for (QImage &image : m_framePool) {
+		image = QImage();
+	}
 	m_hasPendingFrame = false;
 	m_deliveryQueued  = false;
 }
@@ -475,9 +478,15 @@ void PipeWireScreenVideoSource::onStreamParamChanged(std::uint32_t id, const spa
 	spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
 	const spa_pod *params[1];
+	//
+	// The buffer count is asked for too. Left open, Mutter allocates eight, and at 3440x1440 BGRx each one
+	// is 19.8 MB of shared memory mapped into this process: 158 MB for a share. A frame is copied out and
+	// its buffer handed straight back (onStreamProcess()), so this side never holds more than one; three
+	// leaves the compositor one to fill while another waits.
 	params[0] = static_cast< const spa_pod * >(spa_pod_builder_add_object(
-		&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType,
-		SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))));
+		&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
+		SPA_POD_CHOICE_RANGE_Int(CAPTURE_BUFFERS, MIN_CAPTURE_BUFFERS, MAX_CAPTURE_BUFFERS),
+		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))));
 
 	if (m_stream && pw_stream_update_params(m_stream, params, 1) < 0)
 		queueFailure(tr("Could not negotiate readable screen capture buffers."));
@@ -498,7 +507,7 @@ void PipeWireScreenVideoSource::onStreamProcess() {
 							&& buffer->buffer->datas[0].chunk
 							&& (static_cast< std::uint32_t >(buffer->buffer->datas[0].chunk->flags) & SPA_CHUNK_FLAG_EMPTY);
 
-	QImage frame = imageFromBuffer(buffer->buffer, m_size, m_spaFormat);
+	QImage frame = imageFromBuffer(buffer->buffer, m_size, m_spaFormat, pooledFrame(m_size));
 	pw_stream_queue_buffer(m_stream, buffer);
 
 	if (emptyChunk) {
@@ -515,7 +524,32 @@ void PipeWireScreenVideoSource::onStreamProcess() {
 	publishFrame(frame, static_cast< std::uint64_t >(m_clock.elapsed().count()));
 }
 
-QImage PipeWireScreenVideoSource::imageFromBuffer(const spa_buffer *buffer, QSize size, std::uint32_t format) {
+QImage *PipeWireScreenVideoSource::pooledFrame(QSize size) {
+	// A screen share allocated a new full-size image for every frame - 19.8 MB at 3440x1440, up to sixty
+	// times a second - and freed each one on another thread once the encoder was done with it. glibc keeps
+	// memory freed like that for reuse rather than returning it, so the process grew by hundreds of
+	// megabytes over a long share. The pool hands back an image nobody else holds any more (its last
+	// reference is this one) and only allocates when every pooled image is still in use downstream.
+	//
+	// The slot itself is returned, not a copy of it: imageFromBuffer() writes into it while this is its only
+	// reference, so writing does not detach (copy) it, and only then is it shared with the frame it becomes.
+	for (QImage &image : m_framePool) {
+		if (!image.isNull() && image.size() == size && image.isDetached()) {
+			return &image;
+		}
+	}
+	for (QImage &image : m_framePool) {
+		if (image.isNull() || image.size() != size || image.isDetached()) {
+			image = QImage(size, QImage::Format_RGB32);
+			return &image;
+		}
+	}
+	// Every slot is still referenced downstream: imageFromBuffer() makes a one-off image, freed as usual.
+	return nullptr;
+}
+
+QImage PipeWireScreenVideoSource::imageFromBuffer(const spa_buffer *buffer, QSize size, std::uint32_t format,
+												  QImage *target) {
 	if (!buffer || !buffer->n_datas || !buffer->datas || !size.isValid() || size.width() <= 0 || size.height() <= 0
 		|| size.width() > MAX_DIMENSION || size.height() > MAX_DIMENSION)
 		return {};
@@ -538,7 +572,14 @@ QImage PipeWireScreenVideoSource::imageFromBuffer(const spa_buffer *buffer, QSiz
 		static_cast< std::uint64_t >(stride) * static_cast< std::uint64_t >(size.height() - 1) + rowBytes;
 	if (needed > available || needed > data.maxsize - offset)
 		return {};
-	QImage frame(size, QImage::Format_ARGB32);
+	// RGB32, not ARGB32: convertRow() writes opaque pixels (qRgb), and RGB32 is what the VP8/VP9 and tile
+	// encoders take as is - anything else they convert first, which is another full-size copy per frame.
+	const bool inPlace = target && target->size() == size && target->format() == QImage::Format_RGB32;
+	QImage ownFrame;
+	if (!inPlace) {
+		ownFrame = QImage(size, QImage::Format_RGB32);
+	}
+	QImage &frame = inPlace ? *target : ownFrame;
 	if (frame.isNull())
 		return {};
 	if (static_cast< std::uint32_t >(data.chunk->flags) & SPA_CHUNK_FLAG_EMPTY) {

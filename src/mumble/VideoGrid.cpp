@@ -2071,6 +2071,29 @@ void VideoGrid::setStreamCodec(unsigned int senderSession, unsigned int streamID
 	}
 }
 
+void VideoGrid::releasePicture(Surface &surface) {
+	// An unwatched tile paints a placeholder (paintEvent()), so the decoded picture behind it is never
+	// shown again: watching resumes from the sender's next keyframe, hasDecodedFrame having been cleared.
+	// Kept, it pinned up to MAX_SURFACE_WIDTH x MAX_SURFACE_HEIGHT x 4 bytes per stream ever watched, plus a
+	// decoder's reference frames and buffer pool, for as long as the sender stayed in the channel.
+	// Decoders are shared with the decode thread, so one still decoding a frame finishes with its own
+	// reference; decodeEpoch has already been bumped, so nothing it produces is painted.
+	if (!surface.canvas.isNull()) {
+		surface.releasedPictureSize = surface.canvas.size();
+	}
+	surface.canvas        = QImage();
+	surface.canvasGrowths = 0;
+	surface.tileFrameNumbers.clear();
+	surface.vp8.reset();
+#ifdef USE_H264
+	surface.h264.reset();
+	surface.h264Parts           = H264FrameAssembler();
+	surface.h264RecentPartCount = 1;
+#endif
+	surface.awaitingKeyframe   = false;
+	surface.unitsWhileAwaiting = 0;
+}
+
 void VideoGrid::setWatching(unsigned int senderSession, unsigned int streamID, bool watching) {
 	const auto it = m_surfaces.find(surfaceKey(senderSession, streamID));
 
@@ -2096,6 +2119,7 @@ void VideoGrid::setWatching(unsigned int senderSession, unsigned int streamID, b
 		it->second.heldPicture                = QImage();
 		++it->second.decodeEpoch;
 		resetPlayout(it->second);
+		releasePicture(it->second);
 	}
 
 	if (watching) {
@@ -2104,6 +2128,15 @@ void VideoGrid::setWatching(unsigned int senderSession, unsigned int streamID, b
 		// checkForStaleStreams().
 		it->second.lastUnitMsec          = QDateTime::currentMSecsSinceEpoch();
 		it->second.stallRefreshRequested = false;
+
+		// Its picture was freed when watching stopped (releasePicture()). A watched surface without one
+		// holds no cell (occupiesCell()), so the tile would vanish until the sender's next keyframe; a
+		// black picture of the size it had keeps it in place until then.
+		if (it->second.canvas.isNull() && it->second.releasedPictureSize.isValid()) {
+			it->second.canvas = QImage(it->second.releasedPictureSize, QImage::Format_RGB32);
+			it->second.canvas.fill(Qt::black);
+		}
+		it->second.releasedPictureSize = QSize();
 	}
 
 	// Nothing more arrives for an unwatched stream, so a window of its own would sit showing the last

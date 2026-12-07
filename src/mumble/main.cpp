@@ -75,6 +75,15 @@
 #include <spdlog/sinks/qt_sinks.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 
+#include <QtCore/QTimer>
+
+#if defined(__GLIBC__)
+#	include <malloc.h>
+#endif
+
+/// How often startHeapTrimming() returns freed memory to the operating system.
+static constexpr int HEAP_TRIM_INTERVAL_MSEC = 30 * 1000;
+
 #ifdef USE_DBUS
 #	include <QtDBus/QDBusInterface>
 #endif
@@ -134,6 +143,25 @@ static void adoptInstalledMumbleIdentity() {
 			return;
 		}
 	}
+#endif
+}
+
+/**
+ * Hands memory freed by video back to the operating system every half minute.
+ *
+ * Video frames are the largest allocations this client makes - 19.8 MB for a 3440x1440 screen, several of
+ * them per frame across capture, scaling, encoding, decoding and painting - and they are allocated on one
+ * thread and freed on another. glibc keeps freed memory inside its heaps for reuse and only returns what
+ * sits at a heap's very top, so over a long share or call the process kept the high-water mark of every
+ * thread's heap: hundreds of megabytes that were free but never given back, and a resident size that only
+ * ever climbed. malloc_trim() releases the free pages anywhere in every heap. It walks the heaps with each
+ * one locked, which costs a few milliseconds at most every thirty seconds.
+ */
+static void startHeapTrimming() {
+#if defined(__GLIBC__)
+	auto *timer = new QTimer(qApp);
+	QObject::connect(timer, &QTimer::timeout, [] { malloc_trim(0); });
+	timer->start(HEAP_TRIM_INTERVAL_MSEC);
 #endif
 }
 
@@ -999,6 +1027,8 @@ int main(int argc, char **argv) {
 	} else if (!options.startHiddenInTray || Global::get().s.bAutoConnect) {
 		Global::get().mw->on_qaServerConnect_triggered(true);
 	}
+
+	startHeapTrimming();
 
 	if (!Global::get().bQuit)
 		res = a.exec();

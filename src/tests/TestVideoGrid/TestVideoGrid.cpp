@@ -126,6 +126,7 @@ private slots:
 	void bunchedFramesArePlayedOutAtTheirOwnPace();
 	void threadedDecodingDropsFramesOfAStoppedStream();
 	void decodeResumesAtTheNextKeyframe();
+	void unwatchingReleasesThePicture();
 	void anUnrecoverableGapFallsBackToAKeyframe();
 	void aStaleVp8FrameArrivingLateIsDropped();
 	void anAnnouncedButBlankStreamPaintsWithoutCrashing();
@@ -816,6 +817,43 @@ void TestVideoGrid::decodeResumesAtTheNextKeyframe() {
 	QCOMPARE(needed.count(), 0);
 }
 
+// An unwatched tile is a placeholder, so its decoded picture is freed rather than pinned for as long as the
+// sender stays; watching again starts over from the sender's next keyframe.
+void TestVideoGrid::unwatchingReleasesThePicture() {
+	VpxEncoder encoder;
+	encoder.setBitrate(600);
+	encoder.setFramerate(30);
+
+	SyntheticVideoSource source(128, 128);
+	source.setChangeRatio(100);
+
+	VideoGrid grid;
+	announce(grid, SENDER, STREAM, MumbleProto::VideoState_Codec_VP8);
+
+	deliverFrame(grid, encoder.encode(source.render(0), STREAM, 0, 0, true), SENDER, STREAM,
+				 MumbleProto::VideoState_Codec_VP8);
+	QVERIFY(!grid.surfaceFor(SENDER, STREAM).isNull());
+
+	grid.setWatching(SENDER, STREAM, false);
+	QVERIFY(grid.surfaceFor(SENDER, STREAM).isNull());
+
+	// Watching again keeps the tile in its cell with a black picture of the same size until a frame decodes.
+	grid.setWatching(SENDER, STREAM, true);
+	const QImage black = grid.surfaceFor(SENDER, STREAM);
+	QCOMPARE(black.size(), QSize(128, 128));
+	QCOMPARE(black.pixelColor(64, 64), QColor(Qt::black));
+	QCOMPARE(grid.senderCount(), 1);
+
+	// Not a keyframe: the decoder that held its reference is gone, so this cannot be decoded.
+	deliverFrame(grid, encoder.encode(source.render(1), STREAM, 1, 1, false), SENDER, STREAM,
+				 MumbleProto::VideoState_Codec_VP8);
+	QCOMPARE(grid.surfaceFor(SENDER, STREAM), black);
+
+	deliverFrame(grid, encoder.encode(source.render(2), STREAM, 2, 2, true), SENDER, STREAM,
+				 MumbleProto::VideoState_Codec_VP8);
+	QVERIFY(meanDifference(grid.surfaceFor(SENDER, STREAM), black) > 1.0);
+}
+
 // When the missing frame does not come back in time, the old recovery takes over: one keyframe request,
 // and the picture stays frozen (not corrupted) until it is answered.
 void TestVideoGrid::anUnrecoverableGapFallsBackToAKeyframe() {
@@ -942,10 +980,11 @@ void TestVideoGrid::aNewStreamStartsAsAnUnwatchedPreview() {
 	waitForAsyncDecode();
 	QCOMPARE(grid.surfaceFor(SENDER, STREAM).size(), QSize(32, 32));
 
-	// Un-watching again leaves the last picture in place rather than clearing it - paintEvent() falls back
-	// to the placeholder instead of painting it, but it is still there if watching resumes.
+	// Un-watching again keeps the tile, as a placeholder, but frees the picture behind it: paintEvent()
+	// never paints it while unwatched, and watching again starts from fresh tiles anyway.
 	grid.setWatching(SENDER, STREAM, false);
-	QVERIFY(!grid.surfaceFor(SENDER, STREAM).isNull());
+	QCOMPARE(grid.senderCount(), 1);
+	QVERIFY(grid.surfaceFor(SENDER, STREAM).isNull());
 }
 
 // Every tile except your own went unlabelled, because the paint code had a name for the self view and
@@ -2187,8 +2226,10 @@ void TestVideoGrid::hidingOtherPeoplesVideoKeepsItToPutBack() {
 	QVERIFY(!watching.isEmpty());
 	QCOMPARE(watching.last().at(2).toBool(), false);
 
-	// The picture is kept rather than thrown away: that is the whole difference.
-	QVERIFY2(!grid.surfaceFor(SENDER, STREAM).isNull(), "the surface was dropped instead of hidden");
+	// The stream is kept rather than thrown away: that is the whole difference. Its decoded picture is
+	// freed like any unwatched stream's (VideoGrid::releasePicture()), but the surface stays tracked.
+	QVERIFY2(grid.senderSessions() == std::vector< unsigned int >{ SENDER },
+			 "the surface was dropped instead of hidden");
 
 	// A share starting while hidden does not flash into view. Announced rather than announce()d: a real
 	// one arrives unwatched, as a placeholder would, and nobody clicks the eyeball on a tile they cannot

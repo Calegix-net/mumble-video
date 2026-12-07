@@ -545,6 +545,10 @@ protected:
 		/// canvas of the old shape would leave a strip of the old picture beside the new one.
 		QImage heldPicture;
 
+		/// The size of the picture releasePicture() freed when watching stopped, so that watching again can
+		/// put a black one of that size back - see setWatching().
+		QSize releasedPictureSize;
+
 		/// Set once a stall refresh request has gone out for the current silence - see
 		/// checkForStaleStreams() - so the same stall does not re-trigger keyframeNeeded() on every poll
 		/// between the stall threshold and the much longer stale-drop one. Cleared alongside lastUnitMsec
@@ -691,6 +695,8 @@ protected:
 	void flushPlayout();
 	/// Drops a stream's playout state when its decoding starts over.
 	static void resetPlayout(Surface &surface);
+	/// Frees an unwatched stream's decoded picture and decoder - see setWatching().
+	static void releasePicture(Surface &surface);
 
 	/// Frames waiting in the playout queue, at most, before the oldest is shown regardless.
 	static constexpr std::size_t MAX_PLAYOUT_QUEUE = 30;
