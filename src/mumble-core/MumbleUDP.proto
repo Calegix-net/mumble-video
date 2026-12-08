@@ -128,7 +128,9 @@ message Ping {
  *
  * A receiver sends it to the server naming the stream's sender; the server checks the requester is
  * subscribed, stamps requester_session, and forwards it to the sender, who re-sends the listed fragments
- * as ordinary Video datagrams. A server or sender that predates this message drops it as an unknown type.
+ * as Video datagrams carrying that requester_session, so that the server delivers them to the one viewer
+ * who asked (see Video.requester_session). A server or sender that predates this message drops it as an
+ * unknown type.
  */
 message VideoNack {
 	message Unit {
@@ -201,7 +203,18 @@ message Video {
 	// senders.
 	uint64 capture_timestamp_usec = 10;
 
-	// Field indices 11 to 15 are deliberately left free, for the same reason as in Audio above: they
+	// Set only on a fragment re-sent in answer to a VideoNack: that request's requester_session. A server
+	// relays such a fragment to that session alone, and only while it still receives the stream; without
+	// the field it went to every viewer, so one viewer's losses, or one viewer asking on purpose, cost all
+	// of them the re-sent bytes. A server predating the field relays it to every viewer as before, and a
+	// receiver treats the fragment like any other.
+	//
+	// It needs no room in the fragment budget of its own. A client never sets sender_session (the server
+	// stamps it), yet the budget counts it once; a re-send puts this field in that place, with the same
+	// one-byte tag and the same widest varint. That is why it takes index 11 rather than one above 15.
+	uint32 requester_session = 11;
+
+	// Field indices 12 to 15 are deliberately left free, for the same reason as in Audio above: they
 	// cost only a single byte of tag overhead and are reserved for fields that later turn out to be
 	// present on every fragment.
 

@@ -540,6 +540,7 @@ private slots:
 	void aVoicePacketTooBigToRelayCarriesNobodyElsesVoice();
 	void aSharerWhoDisconnectsMidStreamIsForgotten();
 	void aRetransmissionRequestNamesEachFragmentOnce();
+	void aResentFragmentReachesOnlyTheViewerWhoAsked();
 	void aSharerWhoMayNoLongerShareIsForgotten();
 	void aSharerCannotStartStreamsWithoutLimit();
 	void videoDenialsAreLoggedSparingly();
@@ -1633,6 +1634,106 @@ void TestVideoCall::aRetransmissionRequestNamesEachFragmentOnce() {
 							.arg(forwarded[0].units(0).frame_number())
 							.arg(forwarded[0].units(0).unit_id())
 							.arg(got)));
+}
+
+void TestVideoCall::aResentFragmentReachesOnlyTheViewerWhoAsked() {
+	// A sharer answers a viewer's retransmission request with fragments marked for that viewer
+	// (Video.requester_session). The server used to relay every re-sent fragment to every viewer of the stream, so
+	// one viewer's losses, or one viewer asking on purpose, cost all the others the same bytes again.
+	TestClient sharer;
+	TestClient asker;
+	TestClient other;
+	TestClient bystander;
+
+	QVERIFY(sharer.connectAndAuthenticate("sharer-resend", m_port));
+	QVERIFY(asker.connectAndAuthenticate("asker-resend", m_port));
+	QVERIFY(other.connectAndAuthenticate("other-resend", m_port));
+	QVERIFY(bystander.connectAndAuthenticate("bystander-resend", m_port));
+
+	sharer.establishUdpPath();
+	asker.establishUdpPath();
+	other.establishUdpPath();
+	bystander.establishUdpPath();
+	QThread::msleep(300);
+
+	constexpr std::uint32_t STREAM = 5;
+
+	MumbleProto::VideoState announcement;
+	announcement.set_stream_id(STREAM);
+	announcement.set_active(true);
+	announcement.set_codec(MumbleProto::VideoState_Codec_VP8);
+	announcement.set_source_kind(MumbleProto::VideoState_SourceKind_Display);
+	sharer.sendTcp(announcement, TCPMessageType::VideoState);
+
+	for (TestClient *viewer : { &asker, &other }) {
+		QByteArray body;
+		QVERIFY2(viewer->waitFor(TCPMessageType::VideoState, body), "the announcement was not relayed");
+
+		MumbleProto::VideoSubscribe subscribe;
+		subscribe.set_session(sharer.session);
+		subscribe.set_stream_id(STREAM);
+		subscribe.set_subscribe(true);
+		viewer->sendTcp(subscribe, TCPMessageType::VideoSubscribe);
+		QVERIFY2(viewer->waitFor(TCPMessageType::VideoSubscribe, body), "the subscription was not confirmed");
+	}
+
+	// One single-fragment unit per frame, marked for @p requester when that is not 0.
+	const auto sendUnit = [&](std::uint64_t frameNumber, std::uint32_t requester) {
+		VideoUnitHeader header;
+		header.streamID    = STREAM;
+		header.frameNumber = frameNumber;
+		header.isKeyframe  = true;
+		header.isFrameEnd  = true;
+		header.width       = 64;
+		header.height      = 64;
+
+		std::vector< byte > payload(300);
+		for (std::size_t i = 0; i < payload.size(); ++i) {
+			payload[i] = static_cast< byte >((i * 13 + frameNumber) & 0xFF);
+		}
+
+		VideoFragmenter fragmenter;
+		QVERIFY(fragmenter.fragment(header, payload));
+		QCOMPARE(fragmenter.packets().size(), static_cast< std::size_t >(1));
+
+		std::vector< byte > packet = fragmenter.packets()[0];
+		if (requester != 0) {
+			QVERIFY(markVideoResend(packet, requester));
+		}
+
+		std::vector< byte > datagram;
+		QVERIFY(sharer.video.encrypt(packet, datagram));
+		sharer.udp.writeDatagram(reinterpret_cast< const char * >(datagram.data()),
+								 static_cast< qint64 >(datagram.size()), QHostAddress::LocalHost, m_port);
+	};
+
+	const auto receivedBy = [&](TestClient &client, bool &complete) {
+		VideoReassembler reassembler;
+		VideoUnit unit;
+		complete = false;
+		return client.drainVideo(reassembler, sharer.session, unit, complete, 800);
+	};
+
+	bool complete = false;
+
+	// An ordinary fragment reaches both viewers.
+	sendUnit(1, 0);
+	QCOMPARE(receivedBy(asker, complete), 1);
+	QVERIFY(complete);
+	QCOMPARE(receivedBy(other, complete), 1);
+
+	// A re-send for the viewer who asked reaches that viewer, whole, and nobody else.
+	sendUnit(2, asker.session);
+	QCOMPARE(receivedBy(asker, complete), 1);
+	QVERIFY2(complete, "the re-sent fragment did not reassemble");
+	QVERIFY2(receivedBy(other, complete) == 0, "a fragment re-sent for one viewer reached another");
+
+	// One marked for someone not receiving the stream reaches no one: the field cannot route a stream to a
+	// session that is not subscribed to it.
+	sendUnit(3, bystander.session);
+	QVERIFY2(receivedBy(bystander, complete) == 0, "a re-send reached a session not subscribed to the stream");
+	QVERIFY2(receivedBy(asker, complete) == 0, "a re-send marked for a non-subscriber reached a viewer");
+	QVERIFY2(receivedBy(other, complete) == 0, "a re-send marked for a non-subscriber reached a viewer");
 }
 
 void TestVideoCall::aSharerWhoMayNoLongerShareIsForgotten() {

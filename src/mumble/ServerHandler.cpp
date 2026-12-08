@@ -445,8 +445,14 @@ void ServerHandler::sendVideoUnit(const Mumble::Protocol::VideoUnitHeader &heade
 
 	const auto *begin = reinterpret_cast< const Mumble::Protocol::byte * >(payload.constData());
 
+	// Sent without sender_session, which is the server's to stamp. Its room in each fragment is where a re-send
+	// carries requester_session (Mumble::Protocol::markVideoResend), so a fragment of this client never lacks
+	// it.
+	Mumble::Protocol::VideoUnitHeader unsent = header;
+	unsent.senderSession                     = 0;
+
 	if (!m_videoFragmenter.fragment(
-			header, std::span< const Mumble::Protocol::byte >(begin, static_cast< std::size_t >(payload.size())))) {
+			unsent, std::span< const Mumble::Protocol::byte >(begin, static_cast< std::size_t >(payload.size())))) {
 		// Only happens if the unit exceeds what a single unit may hold, which the encoder already avoids
 		// by re-quantising. Dropping it here would be silent, so it is worth knowing about.
 		qWarning("ServerHandler: Dropping oversized video unit of %lld bytes",
@@ -538,6 +544,10 @@ void ServerHandler::resendVideoUnits(const MumbleUDP::VideoNack &received) {
 	}
 	const std::uint32_t requester = request.requester_session();
 
+	// Each re-sent fragment names who asked for it, so that the server delivers it to that viewer alone rather
+	// than to everyone watching. Built in this one buffer, which keeps its capacity across fragments.
+	std::vector< Mumble::Protocol::byte > marked;
+
 	for (const MumbleUDP::VideoNack::Unit &unit : request.units()) {
 		const auto sent = m_sentHistory.find(SentUnitKey{ request.stream_id(), unit.frame_number(), unit.unit_id() });
 		// The history is trimmed only when something new is sent, so while a stream is quiet a unit can stay
@@ -565,7 +575,11 @@ void ServerHandler::resendVideoUnits(const MumbleUDP::VideoNack &received) {
 				++m_nackStats.resendBudgetHit;
 				return false;
 			}
-			if (!sendVideoPacket(fragment)) {
+			marked.assign(fragment.begin(), fragment.end());
+			// Unmarked only when there is no requester to name (a server predating requester_session), and
+			// then it reaches every viewer, as every re-send used to.
+			Mumble::Protocol::markVideoResend(marked, requester);
+			if (!sendVideoPacket(marked)) {
 				return false;
 			}
 			++m_nackStats.fragmentsResent;

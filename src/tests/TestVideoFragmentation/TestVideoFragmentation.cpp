@@ -114,6 +114,8 @@ private slots:
 	void everyPacketFitsTheMTU();
 	void worstCaseHeaderFitsTheMTU();
 	void worstCaseSurvivesRelayStamping();
+	void aMarkedResendSurvivesRelayStamping();
+	void aResendIsMarkedOnlyWhenItFits();
 	void roundtripEmptyPayload();
 	void roundtripSingleFragment();
 	void roundtripMultiFragment();
@@ -409,6 +411,90 @@ void TestVideoFragmentation::worstCaseSurvivesRelayStamping() {
 		QVERIFY(message.ParseFromArray(stamped.data() + 1, static_cast< int >(stamped.size() - 1)));
 		QCOMPARE(message.sender_session(), RELAY_SESSION);
 	}
+}
+
+void TestVideoFragmentation::aMarkedResendSurvivesRelayStamping() {
+	// A client's fragments carry no sender_session. Re-sent, the widest of them gains the widest requester_session,
+	// then the server's stamp, and still has to fit and read back whole.
+	VideoUnitHeader header = makeMaxHeader();
+	header.senderSession   = 0;
+
+	VideoFragmenter fragmenter;
+	QVERIFY(fragmenter.fragment(header, makePayload(VideoFragmenter::maxUnitSize())));
+
+	constexpr std::uint32_t REQUESTER     = std::numeric_limits< std::uint32_t >::max();
+	constexpr std::uint32_t RELAY_SESSION = 0xABCDEF12;
+
+	for (const std::vector< byte > &packet : fragmenter.packets()) {
+		std::vector< byte > resent = packet;
+		QVERIFY2(markVideoResend(resent, REQUESTER), "a client's widest fragment had no room for requester_session");
+
+		const std::vector< byte > stamped = appendSenderSessionStamp(resent, RELAY_SESSION);
+		QVERIFY(stamped.size() + WIRE_OVERHEAD <= MAX_VIDEO_DATAGRAM_SIZE);
+
+		MumbleUDP::Video original;
+		MumbleUDP::Video relayed;
+		QVERIFY(original.ParseFromArray(packet.data() + 1, static_cast< int >(packet.size() - 1)));
+		QVERIFY(relayed.ParseFromArray(stamped.data() + 1, static_cast< int >(stamped.size() - 1)));
+		QCOMPARE(relayed.requester_session(), REQUESTER);
+		QCOMPARE(relayed.sender_session(), RELAY_SESSION);
+		QCOMPARE(relayed.payload(), original.payload());
+		QCOMPARE(relayed.fragment_index(), original.fragment_index());
+		QCOMPARE(relayed.capture_timestamp_usec(), original.capture_timestamp_usec());
+	}
+}
+
+void TestVideoFragmentation::aResendIsMarkedOnlyWhenItFits() {
+	VideoFragmenter fragmenter;
+
+	// No requester to name: a server predating requester_session forwarded the request. Nothing is added, and
+	// the re-send goes to every viewer as before.
+	QVERIFY(fragmenter.fragment(makeHeader(), makePayload(100)));
+	std::vector< byte > unnamed = fragmenter.packets()[0];
+	QVERIFY(!markVideoResend(unnamed, 0));
+	QVERIFY(unnamed == fragmenter.packets()[0]);
+
+	// A small packet that does carry sender_session still has room, and is marked.
+	std::vector< byte > small = fragmenter.packets()[0];
+	QVERIFY(markVideoResend(small, 77));
+	MumbleUDP::Video message;
+	QVERIFY(message.ParseFromArray(small.data() + 1, static_cast< int >(small.size() - 1)));
+	QCOMPARE(message.requester_session(), 77u);
+	QCOMPARE(message.sender_session(), SESSION);
+
+	// A packet filled to the budget with every field at its widest, sender_session included (no client sends
+	// one, and a real fragment's index and count are far narrower), has no room for both the field and the
+	// server's stamp: it is left as it is rather than made too large to arrive.
+	constexpr std::uint32_t MAX32 = std::numeric_limits< std::uint32_t >::max();
+	constexpr std::uint64_t MAX64 = std::numeric_limits< std::uint64_t >::max();
+	MumbleUDP::Video widest;
+	widest.set_sender_session(MAX32);
+	widest.set_stream_id(MAX32);
+	widest.set_frame_number(MAX64);
+	widest.set_unit_id(MAX32);
+	widest.set_fragment_index(MAX32);
+	widest.set_fragment_count(MAX32);
+	widest.set_is_keyframe(true);
+	widest.set_is_frame_end(true);
+	widest.set_capture_timestamp_usec(MAX64);
+	widest.set_x(MAX32);
+	widest.set_y(MAX32);
+	widest.set_width(MAX32);
+	widest.set_height(MAX32);
+	const std::vector< byte > filler = makePayload(VideoFragmenter::maxPayloadPerFragment());
+	widest.set_payload(filler.data(), filler.size());
+	const std::vector< byte > fullBefore = makePacket(widest);
+	QCOMPARE(fullBefore.size() - 1 + SENDER_SESSION_STAMP_OVERHEAD, MAX_VIDEO_PROTOBUF_SIZE);
+
+	std::vector< byte > full = fullBefore;
+	QVERIFY(!markVideoResend(full, 77));
+	QVERIFY(full == fullBefore);
+
+	// Only a Video packet is marked.
+	std::vector< byte > notVideo = { static_cast< byte >(UDPMessageType::VideoNack), 0x08, 0x01 };
+	const std::vector< byte > notVideoBefore = notVideo;
+	QVERIFY(!markVideoResend(notVideo, 77));
+	QVERIFY(notVideo == notVideoBefore);
 }
 
 void TestVideoFragmentation::roundtripEmptyPayload() {

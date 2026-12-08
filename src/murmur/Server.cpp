@@ -1601,8 +1601,19 @@ void Server::relayVideo(ServerUser *sender, const Mumble::Protocol::byte *datagr
 		return;
 	}
 
-	const std::vector< unsigned int > recipients =
-		m_videoRouter.subscribersOf(sender->uiSession, m_relayedVideo.stream_id());
+	std::vector< unsigned int > recipients = m_videoRouter.subscribersOf(sender->uiSession, m_relayedVideo.stream_id());
+
+	// A fragment re-sent in answer to a VideoNack names the viewer who asked (Video.requester_session) and goes
+	// to that viewer alone, and only while they still receive the stream: nobody else asked for it. Relayed to
+	// everyone, as every re-send was before the field existed, one viewer's losses - or one viewer asking on
+	// purpose - cost every other viewer the same bytes again. A sender predating the field leaves it unset,
+	// and its re-sends still go to everyone.
+	if (const unsigned int requester = m_relayedVideo.requester_session(); requester != 0) {
+		if (std::find(recipients.begin(), recipients.end(), requester) == recipients.end()) {
+			return;
+		}
+		recipients.assign(1, requester);
+	}
 
 	if (recipients.empty()) {
 		return;
@@ -1823,17 +1834,20 @@ void Server::relayVideoNack(ServerUser *requester, const std::vector< Mumble::Pr
 
 	// And "actually receiving" has to mean the same thing here as in relayVideo, or the rule leaks through
 	// this path. A deafened subscriber is sent none of a stream's audio fragments, so every unit of it has
-	// a permanent gap and its receiver asks for all of them, forever. The sender would re-send, and
-	// relayVideo would hand the duplicates to every other subscriber - a request for something the
-	// requester is not allowed to have, answered at everyone else's expense.
+	// a permanent gap and its receiver asks for all of them, forever. The sender would re-send them all for
+	// nothing, since relayVideo withholds them from a deafened requester - and a sender predating
+	// Video.requester_session leaves its re-sends unmarked, so relayVideo would hand the duplicates to every
+	// other subscriber instead, a request for something the requester may not have, answered at everyone
+	// else's expense.
 	if (videoStreamCarriesAudio(senderSession, m_relayedNack.stream_id()) && !mayHearStreamAudio(requester)) {
 		return;
 	}
 
 	// Bounds what one request can make a sender re-send: each unit once, each fragment of it once, and no more
-	// than MAX_VIDEO_NACK_UNITS units. A sender re-sends whatever is named, duplicates included, and every
-	// fragment it re-sends is relayed to every viewer, so an unchecked request let one viewer multiply a stream
-	// for all of them. A sender of this release checks again, and limits what it re-sends to any one requester.
+	// than MAX_VIDEO_NACK_UNITS units. A sender re-sends whatever is named, duplicates included, and a sender
+	// predating Video.requester_session has every fragment it re-sends relayed to every viewer, so an unchecked
+	// request let one viewer multiply a stream for all of them. A sender of this release checks again, limits
+	// what it re-sends to any one requester, and marks each re-send for the requester alone.
 	if (!Mumble::Protocol::sanitizeVideoNack(m_relayedNack)) {
 		return;
 	}

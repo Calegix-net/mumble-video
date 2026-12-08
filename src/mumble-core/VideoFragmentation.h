@@ -105,11 +105,11 @@ namespace Protocol {
 	constexpr std::size_t VIDEO_RESEND_HISTORY_BYTES  = 8 * 1024 * 1024;
 	// What a sender re-sends per second, at most: in all, and to any one requester. The total stops requests
 	// from multiplying the sender's uplink, whatever receivers ask for, and is well above what real loss
-	// needs. The share per requester is there because the server relays every re-sent fragment to every
-	// viewer of the stream, not only to the one who asked: without it one viewer, lossy or asking on
-	// purpose, could use the whole budget and starve the repairs the others need. A quarter, about
-	// 2 Mbit/s: a tenth of the heaviest stream a server allows by default, and far more than ordinary loss
-	// on one viewer's link costs.
+	// needs. The share per requester stops one viewer, lossy or asking on purpose, from using the whole
+	// budget and starving the repairs the others need; it also bounds what such a viewer costs everyone else
+	// on a server predating Video.requester_session, which relays every re-sent fragment to every viewer of
+	// the stream rather than only to the one who asked. A quarter, about 2 Mbit/s: a tenth of the heaviest
+	// stream a server allows by default, and far more than ordinary loss on one viewer's link costs.
 	constexpr std::size_t VIDEO_RESEND_BYTES_PER_SECOND               = 1024 * 1024;
 	constexpr std::size_t VIDEO_RESEND_BYTES_PER_REQUESTER_PER_SECOND = 256 * 1024;
 	// How many times a sender answers one requester's requests for the same unit: each attempt the
@@ -143,6 +143,20 @@ namespace Protocol {
 	 * @returns Whether any unit is left to ask for.
 	 */
 	bool sanitizeVideoNack(MumbleUDP::VideoNack &nack);
+
+	/**
+	 * Marks a Video packet (the type byte and message, as VideoFragmenter makes them) as re-sent for
+	 * @p requester, the requester_session of the VideoNack it answers, so that the server relays it to that
+	 * session alone. The field is appended, as the server appends sender_session, rather than reserialised.
+	 *
+	 * It fits because a client's packets never carry sender_session, whose room the fragment budget keeps
+	 * (see MumbleUDP.proto). A packet that does carry it, or is otherwise too large for the field and the
+	 * server's stamp both, is left as it is, and a requester of 0 (a server predating requester_session) adds
+	 * nothing either: such a re-send goes to every viewer, as all of them did before.
+	 *
+	 * @returns Whether the field was added.
+	 */
+	bool markVideoResend(std::vector< byte > &packet, std::uint32_t requester);
 
 	/**
 	 * How much a sender re-sends in answer to retransmission requests: VIDEO_RESEND_BYTES_PER_SECOND in all,
@@ -428,10 +442,11 @@ namespace Protocol {
 		std::map< UnitKey, PendingUnit > m_pending;
 
 		// Units completed within the last VIDEO_REASSEMBLY_TIMEOUT_USEC (at most MAX_REMEMBERED_COMPLETE).
-		// A fragment of one of these is a duplicate - typically a retransmission the server relays to every
-		// subscriber although only one asked - and must not start a new partial unit: that unit would never
-		// complete, would be asked for again, and the answer would reach every other subscriber in turn,
-		// a feedback loop between viewers.
+		// A fragment of one of these is a duplicate - typically a retransmission that a server predating
+		// Video.requester_session relays to every subscriber although only one asked, or a second answer to a
+		// request repeated before the first arrived - and must not start a new partial unit: that unit would
+		// never complete, would be asked for again, and on such a server the answer would reach every other
+		// subscriber in turn, a feedback loop between viewers.
 		static constexpr std::size_t MAX_REMEMBERED_COMPLETE = 4096;
 		std::set< UnitKey > m_recentlyCompleted;
 		std::deque< std::pair< std::uint64_t, UnitKey > > m_completedOrder;

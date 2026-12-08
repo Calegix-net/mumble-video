@@ -68,6 +68,32 @@ namespace Protocol {
 		return kept > 0;
 	}
 
+	bool markVideoResend(std::vector< byte > &packet, std::uint32_t requester) {
+		// Video.requester_session: field 11, a varint. Below 16, so its tag is one byte, the same as
+		// sender_session's, and at its widest it costs what SENDER_SESSION_STAMP_OVERHEAD does.
+		constexpr byte REQUESTER_SESSION_TAG = (11 << 3) | 0;
+
+		if (requester == 0 || packet.size() < 2 || packet[0] != static_cast< byte >(UDPMessageType::Video)) {
+			return false;
+		}
+
+		// The message after the type byte, this field at its widest and the server's sender_session stamp
+		// must all fit. A client's packet always leaves this room (see MumbleUDP.proto); one that does not is
+		// re-sent unmarked rather than made too large to arrive.
+		if (packet.size() - 1 + 2 * SENDER_SESSION_STAMP_OVERHEAD > MAX_VIDEO_PROTOBUF_SIZE) {
+			return false;
+		}
+
+		packet.push_back(REQUESTER_SESSION_TAG);
+		while (requester >= 0x80) {
+			packet.push_back(static_cast< byte >((requester & 0x7F) | 0x80));
+			requester >>= 7;
+		}
+		packet.push_back(static_cast< byte >(requester));
+
+		return true;
+	}
+
 	bool VideoResendLimiter::AnswerKey::operator<(const AnswerKey &other) const {
 		return std::tie(requester, streamID, frameNumber, unitID)
 			   < std::tie(other.requester, other.streamID, other.frameNumber, other.unitID);
@@ -145,8 +171,8 @@ namespace Protocol {
 
 			// Give every field its widest encoding. Protobuf omits fields holding their default value, so
 			// maximal values here really do produce the largest possible metadata. sender_session is
-			// included even though a client leaves it unset, because the server stamps it when relaying
-			// and the packet must still fit afterwards.
+			// included even though a client leaves it unset; a re-sent fragment uses that room for
+			// requester_session instead (markVideoResend), so that field is not counted again here.
 			probe.set_sender_session(std::numeric_limits< std::uint32_t >::max());
 			probe.set_stream_id(std::numeric_limits< std::uint32_t >::max());
 			probe.set_frame_number(std::numeric_limits< std::uint64_t >::max());
