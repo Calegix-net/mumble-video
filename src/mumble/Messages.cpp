@@ -1126,9 +1126,17 @@ void MainWindow::msgPing(const MumbleProto::Ping &) {
 }
 
 void MainWindow::msgCryptSetup(const MumbleProto::CryptSetup &msg) {
-	ConnectionPtr c = Global::get().sh->cConnection;
+	ServerHandlerPtr sh = Global::get().sh;
+	if (!sh)
+		return;
+	ConnectionPtr c = sh->cConnection;
 	if (!c)
 		return;
+
+	// The network thread decrypts with these crypt states and the audio and GUI threads encrypt with them, all
+	// under qmUdp. A key or IV changed without it could land in the middle of any of those.
+	QMutexLocker qml(&sh->qmUdp);
+
 	if (msg.has_key() && msg.has_client_nonce() && msg.has_server_nonce()) {
 		const std::string &key          = msg.key();
 		const std::string &client_nonce = msg.client_nonce();
@@ -1157,7 +1165,8 @@ void MainWindow::msgCryptSetup(const MumbleProto::CryptSetup &msg) {
 	} else {
 		MumbleProto::CryptSetup mpcs;
 		mpcs.set_client_nonce(c->csCrypt->getEncryptIV());
-		Global::get().sh->sendMessage(mpcs);
+		// Goes over TCP (sendProtoMessage()), which does not take qmUdp.
+		sh->sendMessage(mpcs);
 	}
 }
 

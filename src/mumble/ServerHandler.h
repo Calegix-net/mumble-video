@@ -218,11 +218,16 @@ protected:
 	QHostAddress qhaRemote;
 	QHostAddress qhaLocal;
 	QUdpSocket *qusUdp;
-	QMutex qmUdp;
 
 	void handleVoicePacket(const Mumble::Protocol::AudioData &audioData);
 
 public:
+	/// Held for every use of the UDP socket and of the connection's crypt states (csCrypt and videoCrypt):
+	/// the audio thread encrypts voice, this handler's thread encrypts pings and decrypts what arrives, the
+	/// GUI thread encrypts video, and MainWindow::msgCryptSetup() replaces keys and IVs on the GUI thread
+	/// when the server re-keys. Public for that last one.
+	QMutex qmUdp;
+
 	Timer tTimestamp;
 	int iInFlightTCPPings;
 	QTimer *tConnectionTimeoutTimer;

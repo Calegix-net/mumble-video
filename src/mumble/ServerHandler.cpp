@@ -268,8 +268,8 @@ void ServerHandler::udpReady() {
 		if (!connection)
 			continue;
 
-		if (!connection->csCrypt->isValid())
-			continue;
+		// Whether the crypt states are keyed is checked where each is used, under qmUdp: the GUI thread keys
+		// them (MainWindow::msgCryptSetup()).
 
 		// Media datagrams from a server that speaks video carry their channel in the clear, because audio
 		// and video hold separate crypt states and neither can be decrypted with the other's. Any other
@@ -303,15 +303,26 @@ void ServerHandler::udpReady() {
 			continue;
 		}
 
-		if (!connection->csCrypt->decrypt(audio, buffer.data(), buflen)) {
-			if (connection->csCrypt->tLastGood.elapsed() > std::chrono::seconds(5)) {
-				if (connection->csCrypt->tLastRequest.elapsed() > std::chrono::seconds(5)) {
-					connection->csCrypt->tLastRequest.restart();
-					MumbleProto::CryptSetup mpcs;
-					sendMessage(mpcs);
+		{
+			// Under qmUdp: the audio thread encrypts with this crypt state at the same time, and the GUI thread
+			// replaces its key or IVs whenever the server re-keys. Unlocked, a re-key could land in the middle
+			// of a decrypt.
+			QMutexLocker qml(&qmUdp);
+
+			if (!connection->csCrypt->isValid())
+				continue;
+
+			if (!connection->csCrypt->decrypt(audio, buffer.data(), buflen)) {
+				if (connection->csCrypt->tLastGood.elapsed() > std::chrono::seconds(5)) {
+					if (connection->csCrypt->tLastRequest.elapsed() > std::chrono::seconds(5)) {
+						connection->csCrypt->tLastRequest.restart();
+						// Goes over TCP (sendProtoMessage()), which does not take qmUdp.
+						MumbleProto::CryptSetup mpcs;
+						sendMessage(mpcs);
+					}
 				}
+				continue;
 			}
-			continue;
 		}
 
 		if (m_udpDecoder.decode(buffer.subspan(0, buflen - 4))) {
@@ -366,10 +377,6 @@ void ServerHandler::handleVoicePacket(const Mumble::Protocol::AudioData &audioDa
 }
 
 void ServerHandler::sendMessage(const unsigned char *data, int len, bool force) {
-	// One byte longer than the ciphertext: the audio channel byte goes in front of it.
-	static std::vector< unsigned char > crypto;
-	crypto.resize(static_cast< std::size_t >(len + 5));
-
 	QMutexLocker qml(&qmUdp);
 
 	if (!qusUdp)
@@ -398,6 +405,13 @@ void ServerHandler::sendMessage(const unsigned char *data, int len, bool force) 
 		QApplication::postEvent(this,
 								new ServerHandlerMessageEvent(qba, Mumble::Protocol::TCPMessageType::UDPTunnel, true));
 	} else {
+		// One byte longer than the ciphertext: the audio channel byte goes in front of it. One buffer serves
+		// every caller - the audio thread for voice, this handler's thread for pings - so it is only touched
+		// here, under qmUdp. Resized before the lock, as it used to be, one caller could reallocate it while
+		// another was still encrypting into it.
+		static std::vector< unsigned char > crypto;
+		crypto.resize(static_cast< std::size_t >(len + 5));
+
 		const int channelBytes = framing == MediaFraming::ChannelByte ? 1 : 0;
 		if (channelBytes > 0) {
 			crypto[0] = Mumble::Protocol::MEDIA_CHANNEL_AUDIO;
@@ -486,17 +500,18 @@ void ServerHandler::sendVideoUnit(const Mumble::Protocol::VideoUnitHeader &heade
 bool ServerHandler::sendVideoPacket(const std::vector< Mumble::Protocol::byte > &packet) {
 	ConnectionPtr connection(cConnection);
 
-	if (!connection || !connection->videoCrypt.isValid() || m_mediaFraming != MediaFraming::ChannelByte) {
+	if (!connection || m_mediaFraming != MediaFraming::ChannelByte) {
 		return false;
 	}
 
 	std::vector< Mumble::Protocol::byte > datagram;
 
 	// Encrypted under the lock too: video goes out from the GUI thread and retransmission requests from this
-	// handler's own thread, and the crypt state's sequence counter must not be advanced by both at once.
+	// handler's own thread, and the crypt state's sequence counter must not be advanced by both at once. It is
+	// also re-keyed under it (MainWindow::msgCryptSetup()), so whether it is keyed is only asked in here.
 	QMutexLocker qml(&qmUdp);
 
-	if (!qusUdp || !connection->videoCrypt.encrypt(packet, datagram)) {
+	if (!qusUdp || !connection->videoCrypt.isValid() || !connection->videoCrypt.encrypt(packet, datagram)) {
 		return false;
 	}
 
@@ -650,14 +665,26 @@ void ServerHandler::maybeLogNackStats(std::uint64_t nowUsec) {
 void ServerHandler::handleVideoDatagram(std::span< const Mumble::Protocol::byte > datagram) {
 	ConnectionPtr connection(cConnection);
 
-	if (!connection || !connection->videoCrypt.isValid()) {
+	if (!connection) {
 		return;
 	}
 
 	const std::uint64_t nowUsec = static_cast< std::uint64_t >(tTimestamp.elapsed().count());
 
 	Mumble::Protocol::VideoReceiveEvents events;
-	m_videoReceiver.receive(connection->videoCrypt, datagram, nowUsec, events);
+	{
+		// receive() decrypts with videoCrypt, which the GUI thread encrypts with and re-keys
+		// (MainWindow::msgCryptSetup()), both under qmUdp. Released before anything below sends, since
+		// sendVideoPacket() takes it again.
+		QMutexLocker qml(&qmUdp);
+
+		// Nothing from a connection whose audio crypt state is not keyed yet, as before.
+		if (!connection->csCrypt->isValid() || !connection->videoCrypt.isValid()) {
+			return;
+		}
+
+		m_videoReceiver.receive(connection->videoCrypt, datagram, nowUsec, events);
+	}
 
 	if (events.collectedNacks) {
 		maybeLogNackStats(nowUsec);
