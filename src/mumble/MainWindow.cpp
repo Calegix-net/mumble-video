@@ -2390,9 +2390,16 @@ void MainWindow::setupGui() {
 	setupView(false);
 #endif
 
-	loadState(Global::get().s.bMinimalView);
+	const bool restoredLayout = loadState(Global::get().s.bMinimalView, true);
 
-	setupView(false);
+	// A restored layout already has the log and chat docks and the toolbar where it saved them, so they are
+	// not put back in place here. Doing so is not just redundant but unsafe: when the saved window is
+	// maximized (or full screen), Qt keeps a copy of the restored layout to apply once the window reaches its
+	// final size, and that copy points at the layout items of every dock and toolbar. removeDockWidget() and
+	// addToolBar() delete those items without updating the copy, and the next splitDockWidget() or the first
+	// resize puts the copy - deleted items and all - back into the live layout. On Windows that crashed every
+	// start, a maximized window with the video dock across the top being enough.
+	setupView(false, !restoredLayout);
 
 #ifdef Q_OS_MAC
 	setWindowOpacity(1.0f);
@@ -2420,9 +2427,13 @@ void MainWindow::updateWindowTitle() {
 	setWindowTitle(title);
 }
 
-void MainWindow::updateToolbar() {
+void MainWindow::updateToolbar(const bool reposition) {
 	bool layoutIsCustom = Global::get().s.wlWindowLayout == Settings::LayoutCustom;
 	qtIconToolbar->setMovable(layoutIsCustom && !Global::get().s.bLockLayout);
+
+	if (!reposition) {
+		return;
+	}
 
 	// Update the toolbar so the movable flag takes effect.
 	if (layoutIsCustom) {
@@ -2534,6 +2545,9 @@ void MainWindow::closeEvent(QCloseEvent *e) {
 
 	sh.reset();
 
+	// Closing normally means the window state restored at startup did not crash us, even when the window was
+	// closed before releaseWindowStateLatch()'s timer got to say so.
+	releaseWindowStateLatch();
 	storeState(Global::get().s.bMinimalView);
 
 	if (Global::get().talkingUI && Global::get().talkingUI->isVisible()) {
@@ -2573,6 +2587,14 @@ void MainWindow::hideEvent(QHideEvent *e) {
 
 void MainWindow::showEvent(QShowEvent *e) {
 	QMainWindow::showEvent(e);
+
+	if (m_windowStateLatchHeld) {
+		// Qt applies a restored layout to a window that starts maximized or full screen only as the window
+		// gets its final size, and keeps retrying for 150 ms after each resize. Two seconds is well past that
+		// and past the window manager's own resizing. A second show before then just schedules a second,
+		// harmless call.
+		QTimer::singleShot(2000, this, &MainWindow::releaseWindowStateLatch);
+	}
 }
 
 void MainWindow::changeEvent(QEvent *e) {
@@ -3272,7 +3294,7 @@ void MainWindow::setOnTop(bool top) {
 	}
 }
 
-void MainWindow::loadState(const bool minimalView) {
+bool MainWindow::loadState(const bool minimalView, const bool holdLatchUntilShown) {
 	// The Qt restoreGeometry and restoreState methods are very fragile and can crash the
 	// application. Even providing stateVersion() does not prevent all situations where a
 	// stored geometry or state will result in a crash loop.
@@ -3284,7 +3306,7 @@ void MainWindow::loadState(const bool minimalView) {
 
 	if (Global::get().s.preventWindowStates || Global::get().preventWindowStatesCLI) {
 		qWarning() << "Restoring window state and geometry is blocked by settings latch";
-		return;
+		return false;
 	}
 
 	QByteArray geometry;
@@ -3312,16 +3334,41 @@ void MainWindow::loadState(const bool minimalView) {
 		restoreGeometry(geometry);
 	}
 
-	if (!state.isEmpty()) {
-		restoreState(state, stateVersion());
-	}
+	const bool restoredLayout = !state.isEmpty() && restoreState(state, stateVersion());
 
 	qInfo() << "Successfully restored window state and geometry";
+
+	if (holdLatchUntilShown) {
+		// Returning from restoreState() does not mean the state was safe. For a window that is hidden and about
+		// to be maximized or full screen, Qt only lays the restored state out once the window is shown and
+		// resized, so a bad state crashes then, after this function. Clearing the latch here would have
+		// already saved the state back, and the next start would crash on it again: a crash loop with the
+		// latch never set. It is cleared once the window has been shown for a while instead.
+		m_windowStateLatchHeld = true;
+		return restoredLayout;
+	}
 
 	// Write everything back as we did not crash during the restore
 	Global::get().s.preventWindowStates = false;
 	storeState(minimalView);
 	Global::get().s.save();
+
+	return restoredLayout;
+}
+
+void MainWindow::releaseWindowStateLatch() {
+	if (!m_windowStateLatchHeld) {
+		return;
+	}
+
+	m_windowStateLatchHeld = false;
+
+	// Write everything back as we did not crash during the restore or the first layout of the window
+	Global::get().s.preventWindowStates = false;
+	storeState(Global::get().s.bMinimalView);
+	Global::get().s.save();
+
+	qInfo() << "Window state and geometry survived the first show";
 }
 
 void MainWindow::storeState(const bool minimalView) {
@@ -3338,10 +3385,10 @@ void MainWindow::storeState(const bool minimalView) {
 	}
 }
 
-void MainWindow::setupView(bool toggle_minimize) {
+void MainWindow::setupView(bool toggle_minimize, bool arrangeLayout) {
 	bool showit = !Global::get().s.bMinimalView;
 
-	switch (Global::get().s.wlWindowLayout) {
+	switch (arrangeLayout ? Global::get().s.wlWindowLayout : Settings::LayoutCustom) {
 		// Both docks are taken out of the layout before either is put back, in every branch. splitDockWidget()
 		// positions one dock relative to another and needs both to actually be in this window's dock areas;
 		// handed one that the just-restored layout left floating, or tabbed somewhere it no longer expects,
@@ -3377,7 +3424,7 @@ void MainWindow::setupView(bool toggle_minimize) {
 			break;
 	}
 
-	updateToolbar();
+	updateToolbar(arrangeLayout);
 
 	qteChat->updateGeometry();
 

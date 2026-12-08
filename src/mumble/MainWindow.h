@@ -165,7 +165,11 @@ public:
 	void focusNextMainWidget();
 	QPair< QByteArray, QImage > openImageFile();
 
-	void loadState(bool minimalView);
+	/// Restores the saved window geometry and dock/toolbar layout. Returns whether a saved layout was actually
+	/// restored. With holdLatchUntilShown, the crash latch it sets (Settings::preventWindowStates) stays set
+	/// until the window has been shown and laid out, rather than being cleared as soon as Qt returns: see
+	/// releaseWindowStateLatch().
+	bool loadState(bool minimalView, bool holdLatchUntilShown = false);
 	void storeState(bool minimalView);
 
 	void updateChatBar();
@@ -229,6 +233,12 @@ protected:
 	/// dragged a splitter to; this puts it back afterward rather than leaving whatever that round trip
 	/// produced. See changeEvent()'s WindowStateChange handling.
 	QByteArray m_preMinimizeDockState;
+
+	/// Set while loadState(..., true) holds the window state crash latch; see releaseWindowStateLatch().
+	bool m_windowStateLatchHeld = false;
+	/// Clears the crash latch that loadState(..., true) left set, and saves the window state again. Called
+	/// once the window has been shown and laid out without crashing, or on a normal close before that.
+	void releaseWindowStateLatch();
 
 	void createActions();
 	void setupGui();
@@ -488,12 +498,16 @@ public slots:
 	/// window layout setting.
 	/// If the window layout setting is 'custom', the toolbar is made movable. If the
 	/// window layout is not 'custom', the toolbar is locked in place at the top of
-	/// the MainWindow.
-	void updateToolbar();
+	/// the MainWindow. With reposition false only the movable flag is updated and the toolbar stays where
+	/// it is in the layout.
+	void updateToolbar(bool reposition = true);
 	void updateFavoriteButton();
 	void customEvent(QEvent *evt) Q_DECL_OVERRIDE;
 	void findDesiredChannel();
-	void setupView(bool toggle_minimize = true);
+	/// arrangeLayout false leaves the log and chat docks and the toolbar where they are, instead of putting
+	/// them back where the chosen window layout has them; setupGui() passes it right after a saved layout was
+	/// restored.
+	void setupView(bool toggle_minimize = true, bool arrangeLayout = true);
 	void closeEvent(QCloseEvent *e) Q_DECL_OVERRIDE;
 	void resizeEvent(QResizeEvent *e) Q_DECL_OVERRIDE;
 
