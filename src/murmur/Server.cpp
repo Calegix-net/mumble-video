@@ -1214,7 +1214,10 @@ void Server::sendMessage(ServerUser &u, const unsigned char *data, int len, QByt
 		// gets the plain datagram every Mumble client expects. See ServerUser::m_videoCapable.
 		const int channelBytes = u.m_videoCapable ? 1 : 0;
 #if defined(__LP64__)
-		static std::vector< char > ebuffer;
+		// One per thread. This is reached from every virtual server's UDP thread and from the main thread
+		// (voice tunnelled over TCP, see processMsg()), and the lock below is per recipient, so one shared
+		// buffer could be reallocated by one sender while another was still encrypting into it or sending it.
+		static thread_local std::vector< char > ebuffer;
 		ebuffer.resize(static_cast< std::size_t >(len + 5 + 16));
 		char *datagram = reinterpret_cast< char * >(
 			((reinterpret_cast< quint64 >(ebuffer.data()) + 8) & static_cast< quint64 >(~7)) + 4);
