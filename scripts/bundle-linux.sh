@@ -67,6 +67,11 @@ copy_deps() {
                 libva.so*|libva-drm.so*|libva-x11.so*|libva-wayland.so*) continue ;;
             esac
 
+            case "$(basename "${lib}")" in
+                libavcodec.so*|libavformat.so*|libavutil.so*|libswscale.so*|libswresample.so*)
+                    dirname "${lib}" >> "${FFMPEG_DIRS}" ;;
+            esac
+
             cp -L "${lib}" "${OUT_DIR}/lib/" 2>/dev/null && added=1
         done < <(ldd "${file}" 2>/dev/null | awk '/=> \// { print $3 }')
     done < <(find "${OUT_DIR}" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
@@ -74,7 +79,24 @@ copy_deps() {
     return ${added}
 }
 
+# Where each FFmpeg library came from, for the check below.
+FFMPEG_DIRS="$(mktemp)"
+trap 'rm -f "${FFMPEG_DIRS}"' EXIT
+
 while ! copy_deps; do :; done
+
+# The FFmpeg libraries must all come from one build. The client links libavcodec, libavutil and libswscale,
+# and Qt's multimedia plugin links those plus libavformat and libswresample. If the build machine has one
+# FFmpeg in /usr/local and another in /usr/lib64, ldd resolves each library to whichever has it, and the
+# bundle ends up with a mix. That mix ships and starts, but Qt then finds no cameras at all, with nothing in
+# the log to say why - so fail here, where the cause is obvious, instead.
+if [ "$(sort -u "${FFMPEG_DIRS}" | grep -c .)" -gt 1 ]; then
+    echo "bundle-linux.sh: the FFmpeg libraries resolve from more than one directory:" >&2
+    sort -u "${FFMPEG_DIRS}" | sed 's/^/    /' >&2
+    echo "A bundle mixing two FFmpeg builds loses camera support. Build FFmpeg with docker/build-ffmpeg.sh" >&2
+    echo "so that every library Qt and the client link is in one prefix." >&2
+    exit 1
+fi
 
 # Debug symbols are useless without the matching build tree and roughly double the download.
 find "${OUT_DIR}" -type f \( -name '*.so*' -o -name mumble \) -exec strip --strip-unneeded {} + 2>/dev/null || true
