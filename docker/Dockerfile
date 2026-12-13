@@ -31,7 +31,8 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         bzip2-devel glibc-static libstdc++-static python3 \
     && dnf clean all
 
-# A minimal FFmpeg for H.264 screen sharing (build-ffmpeg.sh). Fedora's own leaves the H.264 decoder out.
+# FFmpeg with H.264 decoding and the hardware encoders (build-ffmpeg.sh). Fedora's own leaves the H.264 decoder
+# out. Built complete, not stripped: the bundle needs all of Qt's FFmpeg libraries to come from this one build.
 COPY build-ffmpeg.sh /usr/local/bin/
 RUN build-ffmpeg.sh linux /usr/local \
     && echo /usr/local/lib > /etc/ld.so.conf.d/ffmpeg.conf && ldconfig
