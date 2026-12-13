@@ -68,7 +68,7 @@ jobs:
             libvpx-dev libavcodec-dev libavutil-dev libswscale-dev \
             qt6-speech-dev libpoco-dev nlohmann-json3-dev libspeexdsp-dev libpipewire-0.3-dev \
             libx11-dev libxext-dev libva-dev libdrm-dev nasm libbz2-dev \
-            libsqlite3-dev libpq-dev libmariadb-dev \
+            libsqlite3-dev libpq-dev \
             xvfb ffmpeg imagemagick sqlite3 openssl iproute2 util-linux python3-venv
 
       - uses: hendrikmuhs/ccache-action@v1.2
