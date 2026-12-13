@@ -349,6 +349,7 @@ void PipeWireScreenVideoSource::teardown() {
 	}
 	m_hasPendingFrame = false;
 	m_deliveryQueued  = false;
+	m_hasDelivered    = false;
 }
 
 void PipeWireScreenVideoSource::onStreamStateChanged(int state, const char *error) {
@@ -641,18 +642,48 @@ void PipeWireScreenVideoSource::publishFrame(const QImage &frame, std::uint64_t 
 void PipeWireScreenVideoSource::deliverPendingFrame() {
 	QImage frame;
 	std::uint64_t timestamp = 0;
+	std::uint64_t waitUsec  = 0;
 
 	{
 		QMutexLocker lock(&m_frameMutex);
 
-		m_deliveryQueued = false;
 		if (!m_hasPendingFrame) {
+			m_deliveryQueued = false;
 			return;
 		}
 
-		frame             = m_pendingFrame;
-		timestamp         = m_pendingTimestampUsec;
-		m_hasPendingFrame = false;
+		// The frame rate setting is only a request in the format negotiation, and a compositor is free to
+		// ignore it and deliver at its refresh rate. Logs from a real share showed 68 fps and ~22 Mbit/s going
+		// out against a 30 fps / 10 Mbit/s setting; a viewer on a slower link could not keep up, lost frames
+		// and froze until the next keyframe. So the cap is enforced here too. Frames are coalesced, not
+		// dropped: the newest stays pending and goes out when the interval is up, because a compositor that
+		// only sends on change will not send the last change again - dropping it would leave viewers on a
+		// stale picture until something else changed. 90% of the interval, so ordinary timing jitter at a
+		// 60 Hz source and a 30 fps cap does not push every other frame to the following interval.
+		const unsigned int cap     = m_maxFramerate > 0 ? m_maxFramerate : DEFAULT_FRAMERATE;
+		const std::uint64_t minGap = (1000000ull / cap) * 9 / 10;
+		const auto nowUsec         = static_cast< std::uint64_t >(m_clock.elapsed().count());
+		if (m_hasDelivered && nowUsec >= m_lastDeliveredUsec && nowUsec - m_lastDeliveredUsec < minGap) {
+			// Too soon. m_deliveryQueued stays set: the timer below is the one outstanding delivery, and
+			// frames published meanwhile just replace the pending one.
+			waitUsec = minGap - (nowUsec - m_lastDeliveredUsec);
+		} else {
+			m_deliveryQueued    = false;
+			frame               = m_pendingFrame;
+			timestamp           = m_pendingTimestampUsec;
+			m_hasPendingFrame   = false;
+			m_lastDeliveredUsec = nowUsec;
+			m_hasDelivered      = true;
+		}
+	}
+
+	if (waitUsec > 0) {
+		const auto generation = m_generation.load();
+		QTimer::singleShot(static_cast< int >((waitUsec + 999) / 1000), this, [this, generation]() {
+			if (generation == m_generation)
+				deliverPendingFrame();
+		});
+		return;
 	}
 
 	if (!frame.isNull()) {
