@@ -71,7 +71,6 @@
 #include <memory>
 #include <optional>
 
-#include <spdlog/sinks/daily_file_sink.h>
 #include <spdlog/sinks/dist_sink.h>
 #include <spdlog/sinks/qt_sinks.h>
 #include <spdlog/sinks/rotating_file_sink.h>
@@ -174,35 +173,31 @@ void initLog(QTextBrowser *textBox = nullptr) {
 	log::init(spdlog::level::trace);
 
 	// Set up file log
-#ifndef Q_OS_MACOS
-	// One file per day (Console_YYYY-MM-DD.txt), newest kDailyLogsKept kept. An old Console.txt is left alone.
-	using FileSink = spdlog::sinks::daily_file_sink_mt;
-	static constexpr uint16_t kDailyLogsKept = 7;
+	using FileSink = spdlog::sinks::rotating_file_sink_st;
+	// 5MB
+	static constexpr std::size_t maxSize  = 5 * 1024 * 2024;
+	static constexpr std::size_t maxFiles = 3;
 
-	// A log file can be held open by another process sharing this data directory - on Windows, a regular
-	// Mumble running at the same time keeps its own log locked - and spdlog reports that by throwing.
+#ifndef Q_OS_MACOS
+	// Console.txt can be held open by another process sharing this data directory - on Windows, a regular
+	// Mumble running at the same time keeps its own Console.txt locked - and spdlog reports that by throwing.
 	// Uncaught, that aborted the whole client at startup. Fall back to a log of this process's own, and
 	// failing that run without a file log: logging must never be the reason the client cannot start.
 	const auto filePath = Global::get().qdBasePath.filePath(QLatin1String("Console.txt")).toStdString();
 	try {
-		log::addSink(std::make_shared< FileSink >(filePath, 0, 0, false, kDailyLogsKept));
+		log::addSink(std::make_shared< FileSink >(filePath, maxSize, maxFiles));
 	} catch (const spdlog::spdlog_ex &) {
 		const auto fallbackPath =
 			Global::get()
 				.qdBasePath.filePath(QString::fromLatin1("Console-%1.txt").arg(QCoreApplication::applicationPid()))
 				.toStdString();
 		try {
-			log::addSink(std::make_shared< FileSink >(fallbackPath, 0, 0, false, 1));
+			log::addSink(std::make_shared< FileSink >(fallbackPath, maxSize, 1));
 		} catch (const spdlog::spdlog_ex &) {
 			// No file log at all; the console and the in-app log still work.
 		}
 	}
 #else
-	using FileSink = spdlog::sinks::rotating_file_sink_st;
-	// 5MB
-	static constexpr std::size_t maxSize  = 5 * 1024 * 2024;
-	static constexpr std::size_t maxFiles = 3;
-
 	std::string filePath = "/Library/Logs/Mumble.log";
 	if (const char *homePath = std::getenv("HOME")) {
 		filePath.insert(0, homePath);
