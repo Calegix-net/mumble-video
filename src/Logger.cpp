@@ -71,6 +71,12 @@ void log::init(spdlog::level::level_enum logLevel) {
 	auto logger = std::make_shared< spdlog::logger >(MainLoggerName, masterSink);
 
 	logger->set_level(logLevel);
+	// Without this nothing is flushed to the log file until the process exits cleanly, so a crash or a kill
+	// loses exactly the last lines - the ones a debug log exists to show, and it also hides a live session's
+	// log until the client is closed. Info and above covers qWarning and qInfo, which includes the periodic
+	// video and screen-share stats. Done per message rather than with a timed flush thread because the sinks
+	// are the single-threaded kind, which a second thread must not touch.
+	logger->flush_on(spdlog::level::info);
 
 	set_default_logger(std::move(logger));
 
