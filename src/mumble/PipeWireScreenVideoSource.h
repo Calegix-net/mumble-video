@@ -162,8 +162,7 @@ protected:
 
 	Timer m_clock;
 
-	/// When the last frame was handed to the encoder side, on m_clock; guarded by m_frameMutex. Used to enforce
-	/// the share's frame rate setting on this side of the compositor - see deliverPendingFrame().
+	/// Last frame handed to the encoder side, on m_clock; guarded by m_frameMutex.
 	std::uint64_t m_lastDeliveredUsec = 0;
 	bool m_hasDelivered               = false;
 

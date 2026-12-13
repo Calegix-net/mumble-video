@@ -4,8 +4,7 @@
 #
 # Usage: build-ffmpeg.sh linux|windows <prefix>
 #   linux:   the full default FFmpeg (no programs, no network, no GPL libraries) with VA-API (Intel, AMD) and
-#            NVENC encoders. Not stripped down, because Qt's multimedia plugin in the Linux bundle links the
-#            same libraries and needs the rest of them - see the note on `minimal` below.
+#            NVENC encoders.
 #   windows: stripped to the H.264 decoder, with NVENC, AMF and Media Foundation encoders (cross-built with
 #            MinGW). Media Foundation covers Intel Quick Sync and any other vendor's hardware transform.
 #
@@ -39,17 +38,8 @@ common=(
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc
 )
 
-# Only the Windows build is stripped down to the H.264 decoder. Windows has no Qt FFmpeg multimedia backend
-# sharing these libraries, so nothing else needs them.
-#
-# The Linux bundle (scripts/bundle-linux.sh) ships Qt's FFmpeg multimedia plugin, which links libavformat,
-# libswresample and libavcodec by soname and is what finds cameras: it needs the MJPEG decoder a USB camera
-# sends, and the demuxers and resamplers around it. With this build stripped down, the plugin's libavformat and
-# libswresample still came from the build machine's Fedora FFmpeg, so the bundle held libavcodec, libavutil
-# and libswscale from one build and libavformat and libswresample from another - and Qt found no cameras at
-# all, though the hardware was fine. Building the full default FFmpeg for Linux makes all five libraries one
-# consistent set. The hardware H.264 encoders stay explicit; software encoders that need GPL libraries stay
-# off because --disable-autodetect never enables them.
+# Windows only: stripped to the H.264 decoder. The Linux bundle needs the full set, because Qt's multimedia
+# plugin links libavformat and libswresample too, and mixing them with Fedora's finds no cameras.
 minimal=(
     --disable-everything --disable-avformat --disable-swresample
     --enable-decoder=h264 --enable-parser=h264

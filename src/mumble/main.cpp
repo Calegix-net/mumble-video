@@ -175,10 +175,7 @@ void initLog(QTextBrowser *textBox = nullptr) {
 
 	// Set up file log
 #ifndef Q_OS_MACOS
-	// One log file per day: Console_YYYY-MM-DD.txt, started fresh at local midnight, with the newest
-	// kDailyLogsKept files kept and older ones deleted by the sink itself. (This replaces the single
-	// size-rotated Console.txt, which grew without a time bound and made "what happened yesterday" a
-	// matter of searching one big file.) An existing Console.txt from an older client is left alone.
+	// One file per day (Console_YYYY-MM-DD.txt), newest kDailyLogsKept kept. An old Console.txt is left alone.
 	using FileSink = spdlog::sinks::daily_file_sink_mt;
 	static constexpr uint16_t kDailyLogsKept = 7;
 

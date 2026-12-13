@@ -85,16 +85,11 @@ trap 'rm -f "${FFMPEG_DIRS}"' EXIT
 
 while ! copy_deps; do :; done
 
-# The FFmpeg libraries must all come from one build. The client links libavcodec, libavutil and libswscale,
-# and Qt's multimedia plugin links those plus libavformat and libswresample. If the build machine has one
-# FFmpeg in /usr/local and another in /usr/lib64, ldd resolves each library to whichever has it, and the
-# bundle ends up with a mix. That mix ships and starts, but Qt then finds no cameras at all, with nothing in
-# the log to say why - so fail here, where the cause is obvious, instead.
+# A bundle mixing two FFmpeg builds starts fine but Qt then finds no cameras, so fail here instead.
 if [ "$(sort -u "${FFMPEG_DIRS}" | grep -c .)" -gt 1 ]; then
     echo "bundle-linux.sh: the FFmpeg libraries resolve from more than one directory:" >&2
     sort -u "${FFMPEG_DIRS}" | sed 's/^/    /' >&2
-    echo "A bundle mixing two FFmpeg builds loses camera support. Build FFmpeg with docker/build-ffmpeg.sh" >&2
-    echo "so that every library Qt and the client link is in one prefix." >&2
+    echo "Build FFmpeg with docker/build-ffmpeg.sh so every library is in one prefix." >&2
     exit 1
 fi
 

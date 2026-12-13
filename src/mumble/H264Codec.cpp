@@ -306,11 +306,7 @@ bool H264Encoder::openBackend(const char *name, bool hardwareOnly, int width, in
 		}
 	}
 
-	// SWS_FULL_CHR_H_INP: without it, libswscale samples chroma from every other RGB pixel through a
-	// scalar-only routine (bgr32ToUV_half_c), which profiled as the encode thread's largest cost. With it,
-	// chroma is read at full width by the vectorised converter and averaged by the horizontal scaler.
-	// Measured with the bundled libswscale at 2560x1440: 4.26 ms -> 2.61 ms per frame, luma identical,
-	// and chroma now averages neighbouring pixels instead of dropping one (better on coloured text).
+	// SWS_FULL_CHR_H_INP keeps chroma on the vectorised converter instead of a scalar-only routine.
 	m_sws = sws_getContext(width, height, AV_PIX_FMT_BGRA, width, height, AV_PIX_FMT_NV12,
 						   SWS_POINT | SWS_FULL_CHR_H_INP, nullptr, nullptr, nullptr);
 	if (!m_sws) {

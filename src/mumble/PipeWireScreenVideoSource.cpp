@@ -652,20 +652,14 @@ void PipeWireScreenVideoSource::deliverPendingFrame() {
 			return;
 		}
 
-		// The frame rate setting is only a request in the format negotiation, and a compositor is free to
-		// ignore it and deliver at its refresh rate. Logs from a real share showed 68 fps and ~22 Mbit/s going
-		// out against a 30 fps / 10 Mbit/s setting; a viewer on a slower link could not keep up, lost frames
-		// and froze until the next keyframe. So the cap is enforced here too. Frames are coalesced, not
-		// dropped: the newest stays pending and goes out when the interval is up, because a compositor that
-		// only sends on change will not send the last change again - dropping it would leave viewers on a
-		// stale picture until something else changed. 90% of the interval, so ordinary timing jitter at a
-		// 60 Hz source and a 30 fps cap does not push every other frame to the following interval.
+		// The compositor may ignore the requested frame rate, so cap it here. Frames are coalesced, not dropped:
+		// the newest stays pending, because a compositor that only sends on change will not resend it. The gap is
+		// 90% of the interval so timing jitter does not push every other frame to the next one.
 		const unsigned int cap     = m_maxFramerate > 0 ? m_maxFramerate : DEFAULT_FRAMERATE;
 		const std::uint64_t minGap = (1000000ull / cap) * 9 / 10;
 		const auto nowUsec         = static_cast< std::uint64_t >(m_clock.elapsed().count());
 		if (m_hasDelivered && nowUsec >= m_lastDeliveredUsec && nowUsec - m_lastDeliveredUsec < minGap) {
-			// Too soon. m_deliveryQueued stays set: the timer below is the one outstanding delivery, and
-			// frames published meanwhile just replace the pending one.
+			// Too soon: the timer below is the one outstanding delivery.
 			waitUsec = minGap - (nowUsec - m_lastDeliveredUsec);
 		} else {
 			m_deliveryQueued    = false;

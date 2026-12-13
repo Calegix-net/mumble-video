@@ -270,11 +270,8 @@ QImage i420ToRgbSwscale(const vpx_image_t *source, SwsContext *&cache, SwsContex
 	// figure the pipeline then refused to reproduce, because `-vf scale` is not the call sequence
 	// above and was not measuring the same thing. A convenient tool is not the code under test.
 	//
-	// Update: SWS_BITEXACT turned out to disable that unscaled vectorised converter altogether and route
-	// every frame through the generic scalar path (yuv2rgbx32_1_1_c), which profiled as the decode
-	// thread's largest cost. Measured with the bundled libswscale at 2560x1440: 4.84 ms per frame with
-	// these flags, 0.58 ms with SWS_POINT alone, max difference 2/255 (48.9 dB against the bit-exact
-	// output), full range still exact at both ends. An eightfold speed-up is worth 2 dB nobody can see.
+	// Update: SWS_BITEXACT disables the vectorised converter and was this thread's largest cost. SWS_POINT
+	// alone stays within 2/255 of the bit-exact output.
 	cache = sws_getCachedContext(cache, width, height, AV_PIX_FMT_YUV420P, width, height, AV_PIX_FMT_BGRA,
 								 SWS_POINT, nullptr, nullptr, nullptr);
 
