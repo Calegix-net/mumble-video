@@ -86,6 +86,10 @@ jobs:
             -Dtests=OFF -Dice=OFF -Doverlay=OFF -Dserver=ON -Dclient=ON
           cmake --build build --parallel "$(nproc)"
 
+      # Ubuntu 24.04+ runners block unprivileged user namespaces by default; the harness needs one.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Check that the network namespace works
         run: |
           # Said plainly here rather than discovered as a confusing failure three steps later.
