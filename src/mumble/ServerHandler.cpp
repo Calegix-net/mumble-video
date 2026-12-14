@@ -782,6 +782,8 @@ void ServerHandler::hostnameResolved() {
 	// Exit the ServerHandler thread's event loop with an
 	// error code in case our hostname lookup failed.
 	if (records.isEmpty()) {
+		// qWarning("ServerHandler: DNS: '%s' (port %u) resolved to no records", qPrintable(qsHostName),
+		//		 static_cast< unsigned >(usPort));
 		exit(-1);
 		return;
 	}
@@ -795,6 +797,10 @@ void ServerHandler::hostnameResolved() {
 			auto sa = ServerAddress(addr, record.port());
 			ql.append(sa);
 			qh[sa] = record.hostname();
+			// Debug trail for "why did it dial that address": which name produced which address.
+			// qWarning("ServerHandler: DNS: requested '%s' -> record '%s' -> %s:%u", qPrintable(qsHostName),
+			//		 qPrintable(record.hostname()), qPrintable(addr.toString()),
+			//		 static_cast< unsigned >(record.port()));
 		}
 	}
 	qlAddresses = ql;
@@ -833,6 +839,10 @@ void ServerHandler::run() {
 	bool shouldTryNextTargetServer = true;
 	do {
 		saTargetServer = qlAddresses.takeFirst();
+
+		// qWarning("ServerHandler: connecting to %s:%u (name '%s'), %lld more address(es) queued",
+		//		 qPrintable(saTargetServer.host.toString()), static_cast< unsigned >(saTargetServer.port),
+		//		 qPrintable(qhHostnames.value(saTargetServer)), static_cast< long long >(qlAddresses.size()));
 
 		tConnectionTimeoutTimer = nullptr;
 		qbaDigest               = QByteArray();

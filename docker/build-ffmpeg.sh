@@ -1,12 +1,12 @@
 #!/bin/bash
-# Builds the minimal FFmpeg the client's H.264 screen sharing links (src/mumble/H264Codec.cpp): the H.264
-# decoder, swscale for colour conversion, and the hardware H.264 encoders only. No software encoder, no
-# demuxers, no programs - a few megabytes instead of a hundred, and nothing the client does not call.
+# Builds the FFmpeg the client links for H.264 screen sharing (src/mumble/H264Codec.cpp): the H.264 decoder,
+# swscale for colour conversion, and the hardware H.264 encoders.
 #
 # Usage: build-ffmpeg.sh linux|windows <prefix>
-#   linux:   VA-API (Intel, AMD) and NVENC encoders.
-#   windows: NVENC, AMF and Media Foundation encoders (cross-built with MinGW). Media Foundation covers
-#            Intel Quick Sync and any other vendor's hardware transform.
+#   linux:   the full default FFmpeg (no programs, no network, no GPL libraries) with VA-API (Intel, AMD) and
+#            NVENC encoders.
+#   windows: stripped to the H.264 decoder, with NVENC, AMF and Media Foundation encoders (cross-built with
+#            MinGW). Media Foundation covers Intel Quick Sync and any other vendor's hardware transform.
 #
 # NVENC and AMF need only their headers at build time; the drivers that implement them are loaded at
 # runtime, so a machine without that vendor's GPU simply fails to open that encoder.
@@ -31,12 +31,18 @@ export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_
 
 common=(
     --prefix="${PREFIX}"
-    --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect
-    --disable-avdevice --disable-avfilter --disable-avformat --disable-swresample
+    --disable-programs --disable-doc --disable-network --disable-autodetect
+    --disable-avdevice --disable-avfilter
     --enable-shared --disable-static --enable-pic
-    --enable-decoder=h264 --enable-parser=h264
     --enable-swscale
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc
+)
+
+# Windows only: stripped to the H.264 decoder. The Linux bundle needs the full set, because Qt's multimedia
+# plugin links libavformat and libswresample too, and mixing them with Fedora's finds no cameras.
+minimal=(
+    --disable-everything --disable-avformat --disable-swresample
+    --enable-decoder=h264 --enable-parser=h264
 )
 
 cd "${WORK}/ffmpeg"
@@ -50,7 +56,8 @@ case "${TARGET}" in
             https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git "${WORK}/amf"
         mkdir -p "${PREFIX}/include/AMF"
         cp -r "${WORK}/amf/amf/public/include/"* "${PREFIX}/include/AMF/"
-        ./configure "${common[@]}" \
+        # minimal first: --disable-everything clears any --enable-* that comes before it.
+        ./configure "${minimal[@]}" "${common[@]}" \
             --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- --pkg-config=pkg-config \
             --extra-cflags="-I${PREFIX}/include" \
             --enable-mediafoundation --enable-encoder=h264_mf \

@@ -349,6 +349,7 @@ void PipeWireScreenVideoSource::teardown() {
 	}
 	m_hasPendingFrame = false;
 	m_deliveryQueued  = false;
+	m_hasDelivered    = false;
 }
 
 void PipeWireScreenVideoSource::onStreamStateChanged(int state, const char *error) {
@@ -641,18 +642,42 @@ void PipeWireScreenVideoSource::publishFrame(const QImage &frame, std::uint64_t 
 void PipeWireScreenVideoSource::deliverPendingFrame() {
 	QImage frame;
 	std::uint64_t timestamp = 0;
+	std::uint64_t waitUsec  = 0;
 
 	{
 		QMutexLocker lock(&m_frameMutex);
 
-		m_deliveryQueued = false;
 		if (!m_hasPendingFrame) {
+			m_deliveryQueued = false;
 			return;
 		}
 
-		frame             = m_pendingFrame;
-		timestamp         = m_pendingTimestampUsec;
-		m_hasPendingFrame = false;
+		// The compositor may ignore the requested frame rate, so cap it here. Frames are coalesced, not dropped:
+		// the newest stays pending, because a compositor that only sends on change will not resend it. The gap is
+		// 90% of the interval so timing jitter does not push every other frame to the next one.
+		const unsigned int cap     = m_maxFramerate > 0 ? m_maxFramerate : DEFAULT_FRAMERATE;
+		const std::uint64_t minGap = (1000000ull / cap) * 9 / 10;
+		const auto nowUsec         = static_cast< std::uint64_t >(m_clock.elapsed().count());
+		if (m_hasDelivered && nowUsec >= m_lastDeliveredUsec && nowUsec - m_lastDeliveredUsec < minGap) {
+			// Too soon: the timer below is the one outstanding delivery.
+			waitUsec = minGap - (nowUsec - m_lastDeliveredUsec);
+		} else {
+			m_deliveryQueued    = false;
+			frame               = m_pendingFrame;
+			timestamp           = m_pendingTimestampUsec;
+			m_hasPendingFrame   = false;
+			m_lastDeliveredUsec = nowUsec;
+			m_hasDelivered      = true;
+		}
+	}
+
+	if (waitUsec > 0) {
+		const auto generation = m_generation.load();
+		QTimer::singleShot(static_cast< int >((waitUsec + 999) / 1000), this, [this, generation]() {
+			if (generation == m_generation)
+				deliverPendingFrame();
+		});
+		return;
 	}
 
 	if (!frame.isNull()) {

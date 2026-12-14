@@ -71,6 +71,8 @@ void log::init(spdlog::level::level_enum logLevel) {
 	auto logger = std::make_shared< spdlog::logger >(MainLoggerName, masterSink);
 
 	logger->set_level(logLevel);
+	// Disabled for now: flush per message so a crash or kill does not lose the last lines.
+	// logger->flush_on(spdlog::level::info);
 
 	set_default_logger(std::move(logger));
 

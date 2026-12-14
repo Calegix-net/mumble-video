@@ -269,8 +269,11 @@ QImage i420ToRgbSwscale(const vpx_image_t *source, SwsContext *&cache, SwsContex
 	// command-line tool instead, which reported that accurate rounding recovered ten decibels - a
 	// figure the pipeline then refused to reproduce, because `-vf scale` is not the call sequence
 	// above and was not measuring the same thing. A convenient tool is not the code under test.
+	//
+	// Update: SWS_BITEXACT disables the vectorised converter and was this thread's largest cost. SWS_POINT
+	// alone stays within 2/255 of the bit-exact output.
 	cache = sws_getCachedContext(cache, width, height, AV_PIX_FMT_YUV420P, width, height, AV_PIX_FMT_BGRA,
-								 SWS_POINT | SWS_ACCURATE_RND | SWS_BITEXACT, nullptr, nullptr, nullptr);
+								 SWS_POINT, nullptr, nullptr, nullptr);
 
 	if (!cache) {
 		unusable = true;

@@ -162,6 +162,10 @@ protected:
 
 	Timer m_clock;
 
+	/// Last frame handed to the encoder side, on m_clock; guarded by m_frameMutex.
+	std::uint64_t m_lastDeliveredUsec = 0;
+	bool m_hasDelivered               = false;
+
 	QString m_description;
 };
 

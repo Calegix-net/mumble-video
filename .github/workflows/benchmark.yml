@@ -60,12 +60,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkgconf ccache \
-            qt6-base-dev qt6-tools-dev qt6-tools-dev-tools libqt6svg6-dev qt6-l10n-tools \
+            qt6-base-dev qt6-multimedia-dev qt6-tools-dev qt6-tools-dev-tools libqt6svg6-dev qt6-l10n-tools \
             libgl-dev libboost-dev libssl-dev \
             libprotobuf-dev protobuf-compiler libprotoc-dev \
             libcap-dev libxi-dev libasound2-dev libogg-dev libsndfile1-dev libopus-dev \
             libspeechd-dev libavahi-compat-libdnssd-dev libxcb-xinerama0 \
             libvpx-dev libavcodec-dev libavutil-dev libswscale-dev \
+            qt6-speech-dev libpoco-dev nlohmann-json3-dev libspeexdsp-dev libpipewire-0.3-dev \
+            libx11-dev libxext-dev libva-dev libdrm-dev nasm libbz2-dev \
+            libsqlite3-dev libpq-dev \
             xvfb ffmpeg imagemagick sqlite3 openssl iproute2 util-linux python3-venv
 
       - uses: hendrikmuhs/ccache-action@v1.2
@@ -82,6 +85,10 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -Dtests=OFF -Dice=OFF -Doverlay=OFF -Dserver=ON -Dclient=ON
           cmake --build build --parallel "$(nproc)"
+
+      # Ubuntu 24.04+ runners block unprivileged user namespaces by default; the harness needs one.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check that the network namespace works
         run: |

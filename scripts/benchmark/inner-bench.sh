@@ -155,7 +155,8 @@ sleep 8
 rpc() {
     local dir="$MV_WORK/clients/$1"
     shift
-    HOME="$dir" XDG_RUNTIME_DIR="$dir/run" timeout 10 "$MV_CLIENT" rpc "$@" >/dev/null 2>&1
+    # offscreen: rpc starts a Qt application, which aborts with no display, and a CI runner has none.
+    QT_QPA_PLATFORM=offscreen HOME="$dir" XDG_RUNTIME_DIR="$dir/run" timeout 10 "$MV_CLIENT" rpc "$@" >/dev/null 2>&1
 }
 
 # Asked for repeatedly rather than once: a client that has not finished connecting accepts the request
