@@ -56,7 +56,8 @@ case "${TARGET}" in
             https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git "${WORK}/amf"
         mkdir -p "${PREFIX}/include/AMF"
         cp -r "${WORK}/amf/amf/public/include/"* "${PREFIX}/include/AMF/"
-        ./configure "${common[@]}" "${minimal[@]}" \
+        # minimal first: --disable-everything clears any --enable-* that comes before it.
+        ./configure "${minimal[@]}" "${common[@]}" \
             --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- --pkg-config=pkg-config \
             --extra-cflags="-I${PREFIX}/include" \
             --enable-mediafoundation --enable-encoder=h264_mf \
