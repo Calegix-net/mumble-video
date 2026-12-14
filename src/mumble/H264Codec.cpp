@@ -306,9 +306,8 @@ bool H264Encoder::openBackend(const char *name, bool hardwareOnly, int width, in
 		}
 	}
 
-	// SWS_FULL_CHR_H_INP keeps chroma on the vectorised converter instead of a scalar-only routine.
-	m_sws = sws_getContext(width, height, AV_PIX_FMT_BGRA, width, height, AV_PIX_FMT_NV12,
-						   SWS_POINT | SWS_FULL_CHR_H_INP, nullptr, nullptr, nullptr);
+	m_sws = sws_getContext(width, height, AV_PIX_FMT_BGRA, width, height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr,
+						   nullptr);
 	if (!m_sws) {
 		return false;
 	}
