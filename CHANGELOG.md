@@ -10,6 +10,149 @@ Versions follow [semantic versioning](https://semver.org/) loosely: the patch nu
 the minor number for features, and the fork keeps its own numbering rather than tracking upstream
 Mumble's. "Upstream" below always means the Mumble project this is forked from.
 
+## 1.11.0 (2026-12-18)
+
+Most of this release is in the server: a batch of security and crash fixes, many ported from
+upstream, and limits on what one user's video can make the server or other viewers do. **Update the
+server as well as the clients**; several of these fixes only take effect once the server runs 1.11.0.
+
+### Security
+
+- **The server could send a user someone else's voice.** A voice packet too big to re-encode made the
+  server's shared encoder give up but keep the last packet it had built, and the server sent that
+  instead: any user could receive the previous speaker's voice, from any channel. Such packets are now
+  dropped.
+- **Channel passwords were passed on to everyone.** A user joining a password-protected channel sends
+  the password as an access token, and the server forwarded it to every other user. A client could
+  also set the certificate hash others saw for it (which clients use to recognise friends) and point
+  its comment and avatar at someone else's. The server now clears these before forwarding. From
+  upstream PR 7541.
+- **Guests can no longer log in under a registered user's name.** A client with no certificate and
+  no password was let in as a guest wearing that name; it is now refused as "wrong certificate or
+  password". From upstream PR 7254.
+- **Connections that never log in are dropped.** Anyone able to reach the port could open TLS
+  connections and leave them idle until the server ran out of memory or file descriptors. They are
+  now closed after `handshaketimeout` seconds, a new `mumble-server.ini` option (default 10, 0 turns
+  it off). From upstream PR 7417.
+- **Clients that were rejected or have not logged in are ignored.** Their plugin data reached
+  logged-in users, and messages a rejected client had already sent were still processed. From
+  upstream PR 7339.
+- **Bans match only the range they name.** For a prefix that is not a whole number of bytes, the last
+  byte was not compared at all, so a ban on `10.16.0.0/20` also banned `10.16.16.0`. From upstream
+  PR 7283.
+- **Plugin updates are installed only over HTTPS.** An update URL that was not HTTPS, or a redirect
+  to one, was followed, so anyone on the network path could swap the plugin the client then loaded.
+- **One viewer can no longer make a sharer flood everyone with re-sent video.** Retransmission
+  requests are cleaned of duplicates and capped, one viewer gets at most 256 KiB/s of a sender's
+  re-sends, and with a 1.11.0 server and sender the re-sent video goes only to the viewer who asked
+  for it. Measured with one viewer on a 5 % lossy link: the other viewer used to receive every one of
+  the 5229 re-sent fragments; now it receives none.
+- **A VP9 stream can no longer make every viewer hold 759 MB.** A 37-byte frame declaring a
+  16384x16384 picture did it without showing anything. Decoders now refuse buffers beyond a 4K
+  picture and reset when libvpx sizes itself past that; the Windows build's libvpx also refuses such
+  a header before allocating.
+- **Other ways for one user's video to burden the server or viewers were closed.** Stream starts are
+  metered (16 at once, then 2 a second), where cycling them stuttered voice for the whole server; a
+  sender can no longer grow a viewer's tiled-share canvas a pixel at a time or send progressive JPEG
+  tiles; video permission denials no longer fill the server log; an unsubscribe no longer reveals
+  whether a user in a channel you can't enter is sharing; and a sharer who loses the right to share
+  has their old streams forgotten instead of replayed to newcomers.
+- **Windows: hovering a window in the screen-share picker could make Windows contact a remote file
+  server.** A window title starting with a tag was shown as rich text. Titles are now plain text.
+- **Windows: another user on the same PC could drive your client** through its control pipe,
+  `\\.\pipe\Mumble`, by creating it first. The pipe is now user-only and every connection must come
+  from the same user.
+- **Windows: OpenSSL 3.5.10**, the long-term support series, replaces 3.2.4, which stopped getting
+  fixes in November 2025. It also no longer reads its config from `C:\usr\...`, a folder any local
+  user could create. All build images move from Fedora 42 (end of life since May) to Fedora 44.
+- **Ice `setTexture` and `getTexture`** refused registered users and went ahead for missing ones.
+  From upstream PR 7532.
+
+### Screen sharing
+
+- **The sharer hears when someone starts or stops watching**, a short sound for each, like Discord.
+  Only the sharer hears them, at the notification volume, and each can be turned off under
+  Settings → Video → Sounds. They work on any server.
+- **Shares keep to their frame rate.** The compositor can ignore the rate asked of it, and shares were
+  sending far more than their setting, which froze viewers on slower links. The cap is now enforced
+  by the client.
+- **Sharing the screen your own preview is on no longer loops.** Each repaint of the preview was a new
+  frame, which repainted the preview again, forever, and on Windows froze the client. The preview now
+  repaints only when the picture changed, at most ten times a second.
+- **Long shares no longer pile up memory.** An 11-hour share had grown the client to 670 MB. Linux
+  capture holds 3 PipeWire buffers instead of 8, frames are reused, and unwatching a stream frees its
+  picture and decoder.
+- **After a dropped connection, shares resume only on the same server.** Connecting to a different
+  server while they waited announced your camera and screen there.
+- **Windows: a region on a scaled monitor other than the primary** was drawn on one monitor and
+  cropped from another.
+- **Video keeps working on very long connections.** The server now renews a viewer's video keys before
+  their sequence runs out, which a busy share could reach in hours (`videorekeysequence`, a new ini
+  option).
+
+### The client
+
+- **The window title shows the server you are connected to**, e.g. "Mumble - My Server", so several
+  windows can be told apart.
+- **Windows: a saved window layout no longer crashes every start.** A client closed while maximized,
+  with the video dock across the top, crashed on every start afterwards until the layout was deleted
+  from the settings. That is fixed, and a layout that still crashes now costs one start, not every
+  start.
+- **Linux: cameras are back in the Linux bundle.** It shipped two FFmpeg builds, which left Qt with
+  no cameras.
+- **Linux: audio backends find their library under any of its names.** When the first name tried was
+  missing, every later one failed too, for PipeWire, PulseAudio, JACK and PortAudio. From upstream
+  PR 7324.
+- **A crash when the user list was emptied is fixed.** From upstream PR 7517.
+- **IPv6 addresses are printed correctly** in ban lists, user information and the log. From upstream
+  PR 7288.
+- **Voice and video keep flowing through a re-key.** The client changed its encryption keys on one
+  thread while others were using them.
+- **The Linux bundle now needs glibc 2.43** (Fedora 44 or newer). On Debian 13 or Ubuntu 24.04, use
+  the flatpak, which does not depend on the system's glibc.
+
+### Server
+
+- **22 crash and routing fixes from upstream PR 7402.** Among them: moving or muting a client that
+  was being rejected crashed the server; whispers could reach whoever next got a departed user's
+  session or a removed channel's ID; a new channel could inherit a removed one's cached permissions;
+  one huge VoiceTarget message stalled audio for everyone; one small RequestBlob could make the server
+  send the same avatar thousands of times; and a temporary channel could take a regular channel's ID
+  and delete it when it emptied.
+- **Editing a channel's ACL no longer changes its subchannels' permissions** by deleting the groups
+  they refer to, and an ACL naming a missing group no longer crashes the server. From upstream PR 7471.
+- **Voice is no longer garbled between threads.** Every UDP thread encrypted into one shared buffer,
+  so two sending at once could send a user someone else's ciphertext, or write into freed memory.
+- **A leaving user's streams are forgotten under the lock**, closing a race with the thread that
+  relays video.
+- **User and channel names**: punctuation such as `!"#$%&'*+,/:;<` is refused again by the default
+  patterns, letters such as é or ü are accepted again, and patterns set over Ice match whole names.
+  From upstream PRs 7521 and 7386.
+- **Denying Enter on the root channel works** for connecting users. From upstream PR 7297.
+- **Registered users with a certificate can log in to a password-protected server**, and SuperUser
+  can only log in with its password. From upstream PR 7504.
+- **Ice calls on a stopped virtual server no longer crash the whole process** (upstream PR 7487), and
+  a virtual server without a usable certificate refuses to start instead of running unable to accept
+  anyone (upstream PR 7483).
+- **`--set-su-pw` works on a fresh database.** It was a silent no-op until the server had run once.
+- **Generated SuperUser passwords use the whole alphabet**; the last character was never picked.
+
+### Server image
+
+- **The server image is on Docker Hub**, public, as
+  [`mcnugit/mumble-video-server`](https://hub.docker.com/r/mcnugit/mumble-video-server). This is its
+  first release there, tagged `1.11.0` and `latest`; `dev-latest` follows `main`.
+- **It is a drop-in for the official `mumblevoip/mumble-server` image**: the same `/data` volume, ports,
+  `MUMBLE_CONFIG_*` variables, `/run/secrets` files and `PUID`/`PGID`, so a run line or compose file
+  written for that image works with only the image name changed. CI checks the documented usages
+  before every push. Rootless hosts that bind-mount their data should run it with `PUID=0`, as
+  `scripts/deploy-server.sh` does.
+
+### For developers
+
+- **Builds with GCC 16 and mingw-w64 13**, on Fedora 44 images. Windows builds libvpx 1.17.0 and
+  OpenSSL 3.5.10 from source.
+
 ## 1.10.1 (2026-11-11)
 
 ### Security
