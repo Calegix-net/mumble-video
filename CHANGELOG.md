@@ -141,7 +141,7 @@ server as well as the clients**; several of these fixes only take effect once th
 
 - **The server image is on Docker Hub**, public, as
   [`mcnugit/mumble-video-server`](https://hub.docker.com/r/mcnugit/mumble-video-server). This is its
-  first release there, tagged `1.11.0` and `latest`; `dev-latest` follows `main`.
+  first release there, tagged `v1.11.0` and `latest`; `dev-latest` follows `main`.
 - **It is a drop-in for the official `mumblevoip/mumble-server` image**: the same `/data` volume, ports,
   `MUMBLE_CONFIG_*` variables, `/run/secrets` files and `PUID`/`PGID`, so a run line or compose file
   written for that image works with only the image name changed. CI checks the documented usages
